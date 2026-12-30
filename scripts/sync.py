@@ -1,0 +1,150 @@
+"""Incremental local sync: overlap-buffered fetch, DuckDB ingestion, and transfer/PayPal matching.
+
+Live fetches require explicit user invocation. --dry-run and --skip-fetch perform zero network calls.
+By default, expired or missing sessions never open a browser (pass --allow-reauth to authorize interactively).
+"""
+
+import argparse
+from datetime import date
+import json
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from uuid import UUID
+
+import httpx
+from dotenv import dotenv_values
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import bankimport as bi  # noqa: E402
+from warehouse.config import ConfigError, configured_banks, resolve_bank_config  # noqa: E402
+from warehouse.ingest import ingest_imports_dir, open_warehouse  # noqa: E402
+from warehouse.matching import run_matching  # noqa: E402
+from warehouse.sync import (  # noqa: E402
+    DEFAULT_OVERLAP_DAYS,
+    DEFAULT_START_DATE,
+    plan_sync,
+)
+
+
+def _read_app_id(env_path: Path):
+    if not env_path.is_file():
+        return None
+    raw = dotenv_values(env_path).get("ENABLE_BANKING_APP_ID")
+    if not raw:
+        return None
+    try:
+        return str(UUID(raw))
+    except ValueError:
+        return None
+
+
+def main() -> int:
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "banks",
+        nargs="*",
+        metavar="BANK",
+        help="Provider names (default: from ~/.config/personal-finance/config.json or saved sessions)",
+    )
+    parser.add_argument("--db", default=str(bi.BASE / "warehouse.duckdb"), help="Path to local DuckDB file")
+    parser.add_argument("--overlap-days", type=int, default=DEFAULT_OVERLAP_DAYS, help="Overlap buffer in days (default: 7)")
+    parser.add_argument("--from", "--ab", dest="ab", type=date.fromisoformat, help="Manual start date override (YYYY-MM-DD)")
+    parser.add_argument("--dry-run", action="store_true", help="Print sync plan only (no API calls, no writes)")
+    parser.add_argument("--skip-fetch", action="store_true", help="Skip API fetch; run local ingestion and matching only")
+    parser.add_argument("--allow-reauth", action="store_true", help="Allow interactive browser login for expired sessions")
+    args = parser.parse_args()
+
+    if args.overlap_days < 0:
+        parser.error("--overlap-days muss >= 0 sein.")
+    if args.ab and args.ab > date.today():
+        raise bi.Stop("Startdatum liegt in der Zukunft.")
+
+    app_id = _read_app_id(Path(".env"))
+    con = open_warehouse(args.db)
+    try:
+        try:
+            banks = list(dict.fromkeys(args.banks)) if args.banks else configured_banks(bi.BASE, con)
+            bank_configs = {b: resolve_bank_config(bi.BASE, b) for b in banks}
+        except ConfigError as exc:
+            raise bi.Stop(str(exc)) from None
+
+        plans = plan_sync(
+            con,
+            bi.BASE,
+            banks,
+            app_id=app_id,
+            overlap_days=args.overlap_days,
+            default_start=DEFAULT_START_DATE,
+            override_from=args.ab,
+        )
+        if args.dry_run:
+            print(json.dumps({"mode": "dry_run", "plans": plans}, ensure_ascii=False, indent=2))
+            return 0
+
+        fetch_results = {}
+        reauth_needed = []
+        any_failed = False
+
+        if not args.skip_fetch:
+            bi.private_dir(bi.BASE)
+            if not Path(".env").is_file():
+                raise bi.Stop("Bitte im Projektordner mit bestehender .env starten.")
+            runnable = [p for p in plans if p["ready_noninteractive"] or args.allow_reauth]
+            for p in plans:
+                if not p["ready_noninteractive"] and not args.allow_reauth:
+                    reauth_needed.append(p["bank"])
+                    fetch_results[p["bank"]] = "reauth_required"
+
+            if runnable:
+                with httpx.Client(timeout=60, trust_env=False, follow_redirects=False) as http:
+                    api = bi.Client(http, dotenv_values(".env"))
+                    config = api.request("application").json()
+                    if not (
+                        config.get("environment") == "PRODUCTION"
+                        and config.get("active")
+                        and "AIS" in config.get("services", [])
+                        and bi.CALLBACK in config.get("redirect_urls", [])
+                    ):
+                        raise bi.Stop("App-Aktivierung, AIS und registrierte Callback-URL prüfen.")
+                    for p in runnable:
+                        run_args = SimpleNamespace(ab=date.fromisoformat(p["date_from"]), neu=False)
+                        failed = bi.run(api, p["bank"], run_args, bank_cfg=bank_configs[p["bank"]])
+                        fetch_results[p["bank"]] = "partial_failure" if failed else "ok"
+                        if failed:
+                            any_failed = True
+
+        ingest_stats = ingest_imports_dir(con, bi.BASE / "imports")
+        match_stats = run_matching(con)
+        output = {
+            "plans": plans,
+            "fetch": fetch_results,
+            "reauth_needed": reauth_needed,
+            "ingest": ingest_stats,
+            "matching": match_stats,
+        }
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        if any_failed:
+            return 1
+        if reauth_needed:
+            return 2
+        return 0
+    finally:
+        con.close()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except bi.Stop as exc:
+        print(exc)
+    except (KeyboardInterrupt, EOFError):
+        print("Abgebrochen.")
+    except Exception as exc:
+        print("Lokaler Fehler:", type(exc).__name__, "– Konfiguration, Netzwerk oder Warehouse prüfen.")
+    sys.exit(1)

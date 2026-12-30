@@ -1,0 +1,2 @@
+# Optional dependency for opt-in Google Sheets export (scripts/export.py --spreadsheet-id)
+gspread>=6,<7

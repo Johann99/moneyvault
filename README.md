@@ -1,0 +1,144 @@
+# Personal Finance 🫰🇪🇺
+
+**Private, local-first EU banking & depot aggregator for any LLM — free, secure, and 100% under your control.**
+
+Pull all your European bank accounts, **PayPal**, and brokerage depots (including **Trade Republic**) into **one local database you control**, then plug in **any LLM you already use** (Claude, ChatGPT, Gemini, Antigravity, Cursor, or a local model via Ollama) to prepare your taxes, catch subscription traps, audit contracts, spot missing refunds, or track your net worth.
+
+---
+
+## Why Personal Finance?
+
+| | Commercial finance apps | **Personal Finance** |
+|---|---|---|
+| **Cost** | Monthly subscription / upsells | **Free** (uses Enable Banking personal AIS) |
+| **Data ownership** | Stored on third-party servers | **100% local** on your own machine (`chmod 600`) |
+| **Privacy & tracking** | Ad / partner offers & profiling | **Zero telemetry, zero cloud required** |
+| **AI & analytics** | Locked into one rigid app UI | **Bring your own LLM** (MCP, CLI, or opt-in Google Sheets) |
+| **Security** | Black-box cloud backend | **Open-source & read-only** (balances & history only) |
+
+### Built for trust and simplicity
+- **You keep full control of your data**: Raw responses, private keys, sessions, and your DuckDB database live strictly outside Git in `~/.config/personal-finance/` (`0700` / `0600`). Nothing leaves your machine unless you explicitly opt in.
+- **Strictly read-only**: Uses regulated EU Open Banking (AIS) for balances and transaction history only. Your LLM connects through a locked-down `read_only=True` sandbox (`enable_external_access=False`) with zero access to keys or bank sessions.
+- **2,500+ EU banks, PayPal & Trade Republic**: Connects directly to European banks **and PayPal** via [Enable Banking](https://enablebanking.com/) (ING, DKB, C24, N26, Sparkasse, Comdirect, Revolut, PayPal, and more) alongside **Trade Republic** depot support.
+- **Clean numbers out of the box**: Automatic deduplication, change historization, and non-destructive matching for internal transfers and PayPal bank debits — so expenses are never double-counted.
+- **No coding required**: Click through the **local Web UI** (`scripts/ui.py`) or use the **interactive terminal wizard** (`scripts/setup.py`) on **Linux, macOS, or Windows (WSL2)**.
+
+---
+
+## What You Can Do With Your LLM
+
+Once your data is consolidated, your favorite AI can handle real financial admin — without rigid dashboards or extra apps:
+
+- **Prepare your tax return**: *"Summarize my dividends, interest, withheld taxes, and potentially deductible work expenses or donations from last year."*
+- **Catch subscription traps**: *"Find all recurring charges, memberships, and unused subscriptions — and show what they cost per year."*
+- **Audit contracts & bills**: *"Compare my electricity, internet, mobile, and insurance payments over the last 12 months and flag price increases."*
+- **Track real spending & net worth**: *"Break down my true monthly income, spending, savings rate, and total net worth across all accounts and depots — without double-counting transfers."*
+
+---
+
+## Quickstart (5 Minutes)
+
+### 1. Install & run the offline self-check
+
+Requires Python 3.9–3.12:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python tests/import_offline.py
+```
+
+### 2. Launch the setup wizard (Web UI or Terminal)
+
+Pick whichever feels easiest — both run 100% locally with zero extra dependencies:
+
+- **Click-through Web UI (recommended):**
+  ```sh
+  .venv/bin/python scripts/ui.py
+  ```
+- **Interactive Terminal Wizard:**
+  ```sh
+  .venv/bin/python scripts/setup.py
+  ```
+
+The wizard walks you through 4 simple steps:
+1. Connect your free personal [Enable Banking AIS app](https://enablebanking.com/docs/api/linked-accounts/) (redirect URL `https://localhost:8443/callback`).
+2. Search and pick your EU banks (`~/.config/personal-finance/config.json`).
+3. Authorize read-only access (up to 180 days per consent) for your banks and PayPal, and optionally connect your Trade Republic depot.
+4. Copy your pre-filled **MCP config** for your LLM — or opt into exporting clean summary tabs to **Google Sheets** for mobile access from your phone.
+
+### 3. Everyday commands
+
+```sh
+# Check local status
+.venv/bin/python scripts/setup.py --status
+
+# Sync all active bank sessions incrementally (7-day overlap buffer) + match transfers
+.venv/bin/python scripts/sync.py
+
+# Query directly from the terminal (read-only)
+.venv/bin/python scripts/query.py overview
+.venv/bin/python scripts/query.py cashflow
+
+# Run the local read-only MCP server (stdio) for any MCP-compatible LLM client
+.venv/bin/python -m warehouse.mcp_server --db ~/.config/personal-finance/warehouse.duckdb
+
+# Optional: export clean summary tabs to local CSV or Google Sheets
+.venv/bin/python scripts/export.py --out-dir ~/.config/personal-finance/exports
+```
+
+---
+
+## How It Works Under the Hood
+
+```text
+  EU Banks & PayPal (Enable Banking AIS)  +  Brokerage Depots (Trade Republic)
+                                      │
+                                      ▼
+        ┌──────────────────────────────────────────────────────────┐
+        │  Local DuckDB Warehouse (~/.config/.../warehouse.duckdb) │
+        │  1. raw        Unmodified source payloads & provenance   │
+        │  2. normalized Deduplicated, historized accounts,        │
+        │                transactions, balances, depot events      │
+        │                + non-destructive transfer/PayPal links   │
+        │  3. analytics  Clean SQL views (no double-counting)      │
+        └──────────────────────────────────────────────────────────┘
+                                      │  (read_only=True,
+                                      │   enable_external_access=False)
+             ┌────────────────────────┼────────────────────────┐
+             ▼                        ▼                        ▼
+      Local MCP Server          Read-only CLI         Optional Exporter
+   (Claude, Antigravity,      (Terminal, Ollama,      (Local CSV bundle or
+    Cursor, Windsurf ...)       Python scripts)       opt-in Google Sheets)
+```
+
+---
+
+## Documentation
+
+| Guide | What's inside |
+|---|---|
+| [docs/LLM_GUIDE.md](docs/LLM_GUIDE.md) | Connecting any LLM (MCP, CLI, Google Sheets), data contract, and example prompts |
+| [docs/BANKIMPORT.md](docs/BANKIMPORT.md) | Enable Banking authorization flow, 180-day session reuse, and local CSV checks |
+| [docs/WAREHOUSE.md](docs/WAREHOUSE.md) | Three-layer DuckDB schema, deduplication, historization, and transfer matching |
+| [docs/TRADE_REPUBLIC.md](docs/TRADE_REPUBLIC.md) | File-based Trade Republic CSV depot connector and tax/position views |
+| [docs/AUTOMATION.md](docs/AUTOMATION.md) | Background sync templates for Linux (`systemd`), macOS (`launchd`), Windows (`WSL2`), and Google Sheets |
+| [docs/STATUS.md](docs/STATUS.md) | Current capabilities, offline test suite, and roadmap |
+| [SECURITY.md](SECURITY.md) | Security architecture and handling of sensitive local data |
+
+---
+
+## Project Layout
+
+| Path | Role |
+|---|---|
+| `scripts/ui.py` | Local CSRF-protected click-through Web UI (`127.0.0.1`) |
+| `scripts/setup.py` | Interactive terminal setup wizard and `--status` check |
+| `scripts/bankimport.py` | Enable Banking authorization, pagination, reports, and optional C24 CSV check |
+| `scripts/sync.py` | Incremental local sync with overlap buffer, session checks, ingestion, and matching |
+| `scripts/query.py` | Strictly read-only query CLI (`overview`, `balances`, `cashflow`, `depot`, `sql`) |
+| `scripts/export.py` | Optional read-only tab exporter (local CSV bundle or opt-in Google Sheets push) |
+| `scripts/discover_banks.py`, `scripts/inspect_banks.py` | On-demand CLI to search and inspect Enable Banking providers |
+| `warehouse/` | Core engine: `config`, `schema`, `ingest`, `matching`, `sync`, `query`, `mcp_server`, `export`, `setup_wizard`, `web_ui` |
+| `connectors/trade_republic.py` | File-based read-only connector for Trade Republic CSV exports |
+| `tests/*_offline.py` | 7 synthetic offline test suites (zero real keys or network calls required) |

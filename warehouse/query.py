@@ -1,0 +1,350 @@
+"""Strikt lesende Abfrageschicht (read_only=True, ohne Dateisystemzugriff) für beliebige LLMs und CLIs."""
+
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Optional
+
+import duckdb
+
+ALLOWED_FIRST_TOKENS = {"SELECT", "WITH", "DESCRIBE", "SHOW", "EXPLAIN"}
+FORBIDDEN_TOKENS = {
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "DROP",
+    "CREATE",
+    "ALTER",
+    "TRUNCATE",
+    "COPY",
+    "ATTACH",
+    "DETACH",
+    "INSTALL",
+    "LOAD",
+    "PRAGMA",
+    "CALL",
+    "EXPORT",
+    "IMPORT",
+    "SET",
+    "RESET",
+    "CHECKPOINT",
+    "VACUUM",
+}
+DEFAULT_MAX_ROWS = 200
+ABSOLUTE_MAX_ROWS = 1000
+
+
+class QueryError(Exception):
+    pass
+
+
+def open_readonly(db_path: str) -> duckdb.DuckDBPyConnection:
+    """Öffnet DuckDB strikt im Read-only-Modus ohne externen Dateisystem-/Netzwerkzugriff."""
+    if db_path != ":memory:":
+        target = Path(db_path).expanduser()
+        if not target.is_file():
+            raise QueryError(f"Warehouse-Datei nicht gefunden: {target.name}")
+        db_path = str(target)
+    return duckdb.connect(db_path, read_only=(db_path != ":memory:"), config={"enable_external_access": False})
+
+
+def _strip_literals_and_comments(sql: str) -> str:
+    """Entfernt SQL-Kommentare und ersetzt String-Literale durch Platzhalter für Token-Checks."""
+    out: List[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if ch == "-" and nxt == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            out.append(" ")
+        elif ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            if i + 1 >= n:
+                raise QueryError("Unvollständiger SQL-Kommentar.")
+            i += 2
+            out.append(" ")
+        elif ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < n:
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            else:
+                raise QueryError("Unvollständiges SQL-Literal.")
+            out.append(" '' ")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def validate_readonly_sql(sql: str) -> str:
+    """Prüft, dass genau eine reine Leseabfrage (SELECT/WITH/DESCRIBE/SHOW/EXPLAIN) vorliegt."""
+    if not isinstance(sql, str) or not sql.strip():
+        raise QueryError("SQL-Abfrage ist leer.")
+    cleaned = sql.strip()
+    if cleaned.endswith(";"):
+        cleaned = cleaned[:-1].strip()
+    if not cleaned:
+        raise QueryError("SQL-Abfrage ist leer.")
+
+    scrubbed = _strip_literals_and_comments(cleaned)
+    if ";" in scrubbed:
+        raise QueryError("Nur eine einzelne SQL-Anweisung erlaubt.")
+
+    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", scrubbed)
+    if not tokens:
+        raise QueryError("Ungültige SQL-Abfrage.")
+
+    first = tokens[0].upper()
+    if first not in ALLOWED_FIRST_TOKENS:
+        raise QueryError(f"Nur Leseabfragen ({', '.join(sorted(ALLOWED_FIRST_TOKENS))}) erlaubt.")
+
+    upper_tokens = {t.upper() for t in tokens}
+    blocked = sorted(upper_tokens & FORBIDDEN_TOKENS)
+    if blocked:
+        raise QueryError(f"Schreib- oder Verwaltungsbefehle sind nicht erlaubt: {', '.join(blocked)}.")
+
+    return cleaned
+
+
+def _serialize_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def run_readonly_sql(
+    con: duckdb.DuckDBPyConnection, sql: str, max_rows: int = DEFAULT_MAX_ROWS
+) -> Dict[str, Any]:
+    """Executes a validated read-only SQL query with a hard row limit."""
+    validated = validate_readonly_sql(sql)
+    try:
+        limit = max(1, min(int(max_rows), ABSOLUTE_MAX_ROWS))
+    except (TypeError, ValueError) as exc:
+        raise QueryError("max_rows must be an integer between 1 and 1000.") from exc
+    try:
+        cursor = con.execute(validated)
+        desc = cursor.description or []
+        columns = [col[0] for col in desc]
+        fetched = cursor.fetchmany(limit + 1)
+    except duckdb.Error as exc:
+        raise QueryError(f"SQL-Fehler: {exc}") from None
+
+    truncated = len(fetched) > limit
+    rows = fetched[:limit]
+    records = [
+        {col: _serialize_value(val) for col, val in zip(columns, row)}
+        for row in rows
+    ]
+    return {
+        "columns": columns,
+        "rows": records,
+        "row_count": len(records),
+        "truncated": truncated,
+    }
+
+
+def _schema_catalog(con: duckdb.DuckDBPyConnection) -> Dict[str, Dict[str, List[Dict[str, str]]]]:
+    rows = con.execute(
+        """
+        SELECT table_schema, table_name, column_name, data_type
+        FROM information_schema.columns
+        WHERE table_schema IN ('analytics', 'normalized', 'raw')
+        ORDER BY
+            CASE table_schema WHEN 'analytics' THEN 1 WHEN 'normalized' THEN 2 ELSE 3 END,
+            table_name,
+            ordinal_position
+        """
+    ).fetchall()
+    catalog: Dict[str, Dict[str, List[Dict[str, str]]]] = {}
+    for schema, table, col, dtype in rows:
+        catalog.setdefault(schema, {}).setdefault(table, []).append(
+            {"column": col, "type": dtype}
+        )
+    return catalog
+
+
+def warehouse_overview(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
+    """Liefert eine kompakte, selbstbeschreibende Übersicht über Datenbestand und Schema."""
+    bank_rows = con.execute(
+        """
+        SELECT
+            a.provider,
+            COUNT(DISTINCT a.account_key) AS accounts,
+            COUNT(DISTINCT CASE WHEN a.last_complete_run IS NOT NULL THEN a.account_key END) AS complete_accounts,
+            MAX(a.watermark_run_date) AS latest_run_date,
+            COUNT(t.tx_key) FILTER (WHERE t.status = 'BOOK') AS booked_tx_count,
+            MIN(t.effective_date) FILTER (WHERE t.status = 'BOOK') AS min_date,
+            MAX(t.effective_date) FILTER (WHERE t.status = 'BOOK') AS max_date
+        FROM normalized.accounts a
+        LEFT JOIN normalized.transactions t ON t.account_key = a.account_key
+        GROUP BY 1
+        ORDER BY 1
+        """
+    ).fetchall()
+    bank_providers = [
+        {
+            "provider": r[0],
+            "accounts": r[1],
+            "complete_accounts": r[2],
+            "latest_run_date": _serialize_value(r[3]),
+            "booked_tx_count": r[4],
+            "min_date": _serialize_value(r[5]),
+            "max_date": _serialize_value(r[6]),
+        }
+        for r in bank_rows
+    ]
+
+    depot_rows = con.execute(
+        """
+        SELECT
+            provider,
+            COUNT(*) AS event_count,
+            MIN(event_date) AS min_date,
+            MAX(event_date) AS max_date
+        FROM normalized.security_transactions
+        GROUP BY 1
+        ORDER BY 1
+        """
+    ).fetchall()
+    depot_providers = [
+        {
+            "provider": r[0],
+            "event_count": r[1],
+            "min_date": _serialize_value(r[2]),
+            "max_date": _serialize_value(r[3]),
+        }
+        for r in depot_rows
+    ]
+
+    link_rows = con.execute(
+        """
+        SELECT link_type, confidence, COUNT(DISTINCT link_id) AS pair_count
+        FROM normalized.transaction_links
+        GROUP BY 1, 2
+        ORDER BY 1, 2
+        """
+    ).fetchall()
+    links = [{"link_type": r[0], "confidence": r[1], "pair_count": r[2]} for r in link_rows]
+
+    return {
+        "bank_providers": bank_providers,
+        "depot_providers": depot_providers,
+        "transaction_links": links,
+        "schema": _schema_catalog(con),
+        "guidance": [
+            "For spending and income analysis, prefer analytics.booked_transactions with WHERE NOT is_internal_transfer AND NOT is_excluded_funding_leg.",
+            "Always use effective_date (not booking_date), as some providers like PayPal only supply transaction_date.",
+            "Use analytics.monthly_cashflow for cleaned monthly totals, analytics.latest_balances for balances, and analytics.depot_positions / analytics.depot_annual_tax_summary for brokerage depots.",
+            "Amounts are signed DECIMAL values (negative = outflow/expense, positive = inflow/income).",
+        ],
+    }
+
+
+def get_balances(con: duckdb.DuckDBPyConnection, provider: Optional[str] = None) -> Dict[str, Any]:
+    if provider:
+        rows = con.execute(
+            """
+            SELECT account_key, provider, product, cash_account_type, balance_type,
+                   currency, amount, reference_date, run_date
+            FROM analytics.latest_balances
+            WHERE provider = ?
+            ORDER BY provider, account_key, balance_type
+            """,
+            [provider],
+        ).fetchall()
+    else:
+        rows = con.execute(
+            """
+            SELECT account_key, provider, product, cash_account_type, balance_type,
+                   currency, amount, reference_date, run_date
+            FROM analytics.latest_balances
+            ORDER BY provider, account_key, balance_type
+            """
+        ).fetchall()
+    cols = [
+        "account_key",
+        "provider",
+        "product",
+        "cash_account_type",
+        "balance_type",
+        "currency",
+        "amount",
+        "reference_date",
+        "run_date",
+    ]
+    return {
+        "rows": [{c: _serialize_value(v) for c, v in zip(cols, r)} for r in rows],
+        "row_count": len(rows),
+    }
+
+
+def get_monthly_cashflow(
+    con: duckdb.DuckDBPyConnection,
+    from_month: Optional[str] = None,
+    to_month: Optional[str] = None,
+) -> Dict[str, Any]:
+    clauses = []
+    params: List[Any] = []
+    if from_month:
+        clauses.append("month >= ?")
+        params.append(from_month)
+    if to_month:
+        clauses.append("month <= ?")
+        params.append(to_month)
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = f"""
+        SELECT month, currency, booked_count, effective_count,
+               gross_inflow, gross_outflow,
+               effective_income, effective_expense, effective_net
+        FROM analytics.monthly_cashflow
+        {where}
+        ORDER BY month, currency
+    """
+    rows = con.execute(sql, params).fetchall()
+    cols = [
+        "month",
+        "currency",
+        "booked_count",
+        "effective_count",
+        "gross_inflow",
+        "gross_outflow",
+        "effective_income",
+        "effective_expense",
+        "effective_net",
+    ]
+    return {
+        "rows": [{c: _serialize_value(v) for c, v in zip(cols, r)} for r in rows],
+        "row_count": len(rows),
+    }
+
+
+def get_depot_summary(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
+    pos = run_readonly_sql(con, "SELECT * FROM analytics.depot_positions", max_rows=500)
+    cash = run_readonly_sql(con, "SELECT * FROM analytics.depot_cash_summary", max_rows=100)
+    tax = run_readonly_sql(con, "SELECT * FROM analytics.depot_annual_tax_summary", max_rows=100)
+    return {
+        "positions": pos["rows"],
+        "cash_summary": cash["rows"],
+        "annual_tax_summary": tax["rows"],
+    }

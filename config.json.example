@@ -1,0 +1,21 @@
+{
+  "country": "DE",
+  "psu_type": "personal",
+  "language": "de",
+  "banks": [
+    {
+      "name": "C24",
+      "country": "DE",
+      "auth_method": "PUSH_OTP"
+    },
+    {
+      "name": "ING-DiBa",
+      "country": "DE"
+    },
+    {
+      "name": "PayPal",
+      "country": "DE",
+      "auth_hosts": ["www.paypal.com", "paypal.com"]
+    }
+  ]
+}
