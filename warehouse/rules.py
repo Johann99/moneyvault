@@ -60,6 +60,7 @@ def load_rules_file(rules_path: Path) -> List[Dict[str, Any]]:
                 "match": match,
                 "compiled_regex": compiled_regex,
                 "set": actions,
+                "continue_matching": bool(rule.get("continue_matching", False)),
             }
         )
     return validated
@@ -175,6 +176,7 @@ def apply_rules(
         if tx["tx_key"] in existing_manual or tx["tx_key"] in manual_file:
             continue
         category: Optional[str] = None
+        merchant_alias: Optional[str] = None
         tags: List[str] = []
         note: Optional[str] = None
         is_tax = False
@@ -188,6 +190,8 @@ def apply_rules(
                 matched_rule = rule["name"]
             if category is None and actions.get("category"):
                 category = str(actions["category"]).strip() or None
+            if merchant_alias is None and actions.get("merchant_alias"):
+                merchant_alias = str(actions["merchant_alias"]).strip() or None
             for tag in _as_list(actions.get("tags")):
                 if tag not in tags:
                     tags.append(tag)
@@ -203,6 +207,7 @@ def apply_rules(
                 (
                     tx["tx_key"],
                     category,
+                    merchant_alias,
                     json.dumps(tags, ensure_ascii=False) if tags else None,
                     note,
                     is_tax,
@@ -219,8 +224,8 @@ def apply_rules(
             con.executemany(
                 """
                 INSERT INTO normalized.transaction_annotations (
-                    tx_key, category, tags_json, note, is_tax_relevant, matched_rule, source, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    tx_key, category, merchant_alias, tags_json, note, is_tax_relevant, matched_rule, source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rule_inserts,
             )
@@ -230,10 +235,11 @@ def apply_rules(
             con.execute(
                 """
                 INSERT INTO normalized.transaction_annotations (
-                    tx_key, category, tags_json, note, is_tax_relevant, matched_rule, source, updated_at
-                ) VALUES (?, ?, ?, ?, ?, NULL, 'manual', ?)
+                    tx_key, category, merchant_alias, tags_json, note, is_tax_relevant, matched_rule, source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'manual', ?)
                 ON CONFLICT (tx_key) DO UPDATE SET
                     category = EXCLUDED.category,
+                    merchant_alias = EXCLUDED.merchant_alias,
                     tags_json = EXCLUDED.tags_json,
                     note = EXCLUDED.note,
                     is_tax_relevant = EXCLUDED.is_tax_relevant,
@@ -244,6 +250,7 @@ def apply_rules(
                 [
                     tx_key,
                     str(entry["category"]).strip() if entry.get("category") else None,
+                    str(entry["merchant_alias"]).strip() if entry.get("merchant_alias") else None,
                     json.dumps(tags, ensure_ascii=False) if tags else None,
                     str(entry["note"]).strip() if entry.get("note") else None,
                     bool(entry.get("is_tax_relevant", False)),

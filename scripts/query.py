@@ -19,6 +19,8 @@ from warehouse.query import (  # noqa: E402
     get_recurring_payments,
     get_spending_by_category,
     get_total_net_worth,
+    get_unmapped_merchants,
+    get_unmatched_receipts,
     open_readonly,
     run_readonly_sql,
     warehouse_overview,
@@ -72,6 +74,13 @@ def main() -> int:
         help="Include consolidated EUR total with explicit FX approximation disclosure",
     )
 
+    p_unm = sub.add_parser("unmapped-merchants", help="Show top counterparties missing category and merchant_alias")
+    p_unm.add_argument("--limit", type=int, default=50, help="Maximum rows (default 50)")
+
+    p_rc = sub.add_parser("unmatched-receipts", help="Show email receipts/refunds not linked to a booked transaction")
+    p_rc.add_argument("--doc-type", help="Optional filter (refund, return, order, invoice, subscription, ...)")
+    p_rc.add_argument("--limit", type=int, default=100, help="Maximum rows (default 100)")
+
     p_sql = sub.add_parser("sql", help="Execute a single read-only SQL query")
     p_sql.add_argument("query", help="SELECT/WITH/DESCRIBE/SHOW/EXPLAIN query")
     p_sql.add_argument("--max-rows", type=int, default=DEFAULT_MAX_ROWS, help="Maximum rows (1..1000)")
@@ -105,6 +114,14 @@ def main() -> int:
         elif args.command == "net-worth":
             result = get_total_net_worth(
                 con, include_eur_approx=args.eur_approx, redact_mode=redact_mode
+            )
+        elif args.command == "unmapped-merchants":
+            result = get_unmapped_merchants(
+                con, limit=args.limit, redact_mode=redact_mode
+            )
+        elif args.command == "unmatched-receipts":
+            result = get_unmatched_receipts(
+                con, doc_type=args.doc_type, limit=args.limit, redact_mode=redact_mode
             )
         elif args.command == "sql":
             result = run_readonly_sql(

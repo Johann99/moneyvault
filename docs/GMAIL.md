@@ -1,0 +1,90 @@
+# Optional Read-Only Gmail & Email Receipt Context Connector
+
+Bank statements often show cryptic legal names (e.g. a local grocery franchisee) or generic marketplace charges (e.g. Amazon or PayPal) without item details. MoneyVault's optional email context connector enriches your DuckDB warehouse with structured invoice, order, subscription, contract, and refund context — **100% locally and strictly read-only**.
+
+## Security & Privacy Guarantees
+
+- **Read-only OAuth scope only**: Live Gmail fetches request **strictly** `https://www.googleapis.com/auth/gmail.readonly` — MoneyVault can never send, modify, label, or delete emails.
+- **Finance-only query filter**: By default, only emails matching receipt/invoice/order/refund/subscription keywords are fetched (`DEFAULT_GMAIL_QUERY`), so private non-financial conversations are never ingested.
+- **Explicit opt-in**: `scripts/sync.py` never calls Gmail on its own; live Gmail ingestion only runs when you explicitly pass `--live` to `scripts/gmail_import.py`.
+- **Private credentials (`chmod 600`)**: `gmail-credentials.json` and `gmail-token.json` live outside Git in `~/.config/moneyvault/` and are verified for mode `0600` (symlinks rejected).
+- **Redaction & formula safety**: `sender_email` is always masked under `--redact`, email subjects/summaries are stripped under `--redact-strict`, and all exported text cells pass through CWE-1236 formula-injection sanitization.
+
+---
+
+## Option A: Local Offline Email Import (Zero Extra Dependencies)
+
+Import `.json`, `.jsonl`, `.eml`, or a folder of `.eml` files with zero external packages or network calls:
+
+```sh
+.venv/bin/python scripts/gmail_import.py --file /path/to/receipts-dir/
+# Or via unified CLI:
+.venv/bin/python -m warehouse.cli import email /path/to/receipts.json
+```
+
+Expected JSON format (single object, JSON array, `{"messages": [...]}`, or JSONL):
+
+```json
+[
+  {
+    "message_id": "msg-001",
+    "date": "2026-03-14",
+    "from": "Amazon.de <auto-confirm@amazon.de>",
+    "subject": "Ihre Amazon.de Bestellung 304-1234567-8901234",
+    "body_text": "Artikel: Ergonomische Maus & USB-C Hub\nGesamtbetrag: 54,90 €"
+  }
+]
+```
+
+---
+
+## Option B: Live Read-Only Gmail API Fetch (Opt-In)
+
+### 1. Install optional Gmail dependencies
+
+```sh
+.venv/bin/python -m pip install -r requirements-gmail.txt
+```
+
+### 2. Create a personal Gmail Desktop OAuth client (Google Cloud)
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/), create or select a personal project, and enable the **Gmail API**.
+2. Under **APIs & Services → OAuth consent screen**, choose **External** (Testing mode) and add your own Gmail address as a Test User.
+3. Under **Credentials → Create Credentials → OAuth client ID**, choose **Desktop app** and download the JSON file.
+4. Save it outside Git with strict permissions:
+   ```sh
+   mkdir -p ~/.config/moneyvault && chmod 700 ~/.config/moneyvault
+   mv ~/Downloads/client_secret_*.json ~/.config/moneyvault/gmail-credentials.json
+   chmod 600 ~/.config/moneyvault/gmail-credentials.json
+   ```
+
+### 3. Fetch & match finance receipts (read-only)
+
+```sh
+# First run opens a local browser consent screen for gmail.readonly only
+# and stores the refreshable token at ~/.config/moneyvault/gmail-token.json (chmod 600)
+.venv/bin/python scripts/gmail_import.py --live --days 90
+```
+
+On a headless server (e.g. Linux homelab), authorize once on your laptop to generate `gmail-token.json`, then copy both `gmail-credentials.json` and `gmail-token.json` via `scp` (`chmod 600`) to `~/.config/moneyvault/` on the server.
+
+---
+
+## How Matching & DuckDB Layers Work
+
+1. **`raw.email_messages`**: Stores raw message metadata and JSON payload with provenance.
+2. **`normalized.receipt_context`**: Deterministically extracts `event_date`, `sender_name`, `sender_email`, `sender_domain`, `doc_type` (`order`, `invoice`, `refund`, `return`, `subscription`, `contract`, `receipt`, `other`), `merchant_hint`, `amount`, `currency`, `order_id`, and `items_summary`.
+3. **`normalized.transaction_context_links`**: Non-destructively links receipts to booked bank transactions (`created_by = 'auto_context_matcher'`, preserving any manual links):
+   - **High confidence (`order_id_and_amount` / `order_id_in_remittance`)**: Order or invoice ID appears in the transaction's `remittance_text` within `-5..+21` days.
+   - **High confidence (`amount_date_merchant`)**: Exact amount + currency + direction (`DBIT` for orders/invoices, `CRDT` for refunds/returns) within date window + merchant/domain token overlap.
+   - **Medium confidence (`amount_unique_window`)**: Exact amount + currency + direction within a tight date window when there is strictly **one** candidate transaction (helpful when bank statements show a legal franchisee name instead of the brand name).
+4. **`analytics.booked_transactions`**: Exposes aggregated `context_count`, `context_doc_type`, `context_merchant`, `context_order_id`, `context_confidence`, and `context_summary` without duplicating transaction rows.
+5. **`analytics.unmatched_receipts`**: Lists receipts not yet linked to a bank booking — ideal for catching missing refunds (`doc_type IN ('refund', 'return')`).
+
+```sh
+# Inspect unmatched refunds / orders
+.venv/bin/python scripts/query.py unmatched-receipts --doc-type refund
+
+# Re-run local matching after new bank syncs (also runs automatically in scripts/sync.py)
+.venv/bin/python scripts/gmail_import.py --match-only
+```

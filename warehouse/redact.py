@@ -23,10 +23,29 @@ ALWAYS_MASK_COLUMNS = {
     "counterparty_iban",
     "account_number",
     "identification_hash",
+    "sender_email",
 }
 ACCOUNT_KEY_COLUMNS = {"account_key"}
-STRICT_NAME_COLUMNS = {"counterparty_name", "merchant_name"}
-STRICT_TEXT_COLUMNS = {"remittance_text", "description", "payment_reference", "annotation_note"}
+STRICT_NAME_COLUMNS = {
+    "counterparty_name",
+    "merchant_name",
+    "merchant_alias",
+    "display_merchant",
+    "sender_name",
+    "merchant_hint",
+    "context_merchant",
+}
+STRICT_TEXT_COLUMNS = {
+    "remittance_text",
+    "description",
+    "payment_reference",
+    "annotation_note",
+    "subject",
+    "snippet",
+    "items_summary",
+    "context_summary",
+    "sample_remittance",
+}
 
 
 def _short_token(prefix: str, value: str) -> str:

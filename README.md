@@ -24,7 +24,8 @@ Pull all your European bank accounts, **PayPal**, and brokerage depots (includin
 - **Strictly read-only**: Uses regulated EU Open Banking (AIS) for balances and transaction history only. Your LLM connects through a locked-down `read_only=True` sandbox (`enable_external_access=False`) with zero access to keys or bank sessions.
 - **2,500+ EU banks, PayPal, Depots & local files**: Connects directly to European banks **and PayPal** via [Enable Banking](https://enablebanking.com/) alongside **Trade Republic**, **ISO 20022 CAMT.053 XML**, configurable **CSV** (credit cards & history), **manual assets/liabilities**, and optional local **market prices**.
 - **Clean numbers & honest FX**: Automatic deduplication, historization, genuine bank exchange-rate capture, and non-destructive matching for internal transfers, PayPal debits, brokerage funding, and credit card settlements — with explicit approximation disclosure if opt-in reference FX rates are ever used.
-- **Privacy-first LLM docking**: Built-in `stdio` MCP server with curated prompts, deterministic analytics views (`recurring_payments`, `spending_by_category`, `total_net_worth`), declarative tagging rules, and optional `--redact` / `--redact-strict` PII masking for cloud LLMs.
+- **Rich spending context (Merchant Aliases + Optional Gmail Receipts)**: Map cryptic legal/franchisee names (e.g. local grocery franchisees) to readable `display_merchant` aliases via `rules.json` + `analytics.unmapped_merchants`, and optionally link read-only Gmail/email orders, invoices, and refunds directly onto your booked transactions (`context_summary`, `analytics.unmatched_receipts`).
+- **Privacy-first LLM docking**: Built-in `stdio` MCP server with curated prompts, deterministic analytics views (`recurring_payments`, `spending_by_category`, `unmapped_merchants`, `unmatched_receipts`, `total_net_worth`), declarative tagging rules, and optional `--redact` / `--redact-strict` PII masking for cloud LLMs.
 - **No coding required**: Click through the **local Web UI** (`scripts/ui.py`), use the **interactive terminal wizard** (`scripts/setup.py`), or install the unified `moneyvault` CLI (`pip install -e .` / Docker) on **Linux, macOS, or Windows (WSL2)**.
 
 ---
@@ -133,6 +134,7 @@ The wizard walks you through 4 simple steps:
 | [docs/BANKIMPORT.md](docs/BANKIMPORT.md) | Enable Banking authorization flow, 180-day session reuse, and local CSV checks |
 | [docs/WAREHOUSE.md](docs/WAREHOUSE.md) | Three-layer DuckDB schema, deduplication, historization, and transfer matching |
 | [docs/TRADE_REPUBLIC.md](docs/TRADE_REPUBLIC.md) | File-based Trade Republic CSV depot connector and tax/position views |
+| [docs/GMAIL.md](docs/GMAIL.md) | Optional read-only Gmail / local email receipt ingestion and transaction context linking |
 | [docs/AUTOMATION.md](docs/AUTOMATION.md) | Background sync templates for Linux (`systemd`), macOS (`launchd`), Windows (`WSL2`), and Google Sheets |
 | [docs/STATUS.md](docs/STATUS.md) | Current capabilities, offline test suite, and roadmap |
 | [SECURITY.md](SECURITY.md) | Security architecture and handling of sensitive local data |
@@ -147,10 +149,11 @@ The wizard walks you through 4 simple steps:
 | `scripts/setup.py` | Interactive terminal setup wizard and `--status` check |
 | `scripts/bankimport.py` | Enable Banking authorization, pagination, reports, and optional C24 CSV check |
 | `scripts/sync.py` | Incremental local sync with overlap buffer, session checks, ingestion, and matching |
-| `scripts/query.py` | Strictly read-only query CLI (`overview`, `balances`, `cashflow`, `depot`, `sql`) |
+| `scripts/query.py` | Strictly read-only query CLI (`overview`, `balances`, `cashflow`, `depot`, `unmapped-merchants`, `unmatched-receipts`, `sql`) |
+| `scripts/gmail_import.py` | Optional read-only Gmail API & local `.json`/`.jsonl`/`.eml` receipt importer + context matcher |
 | `scripts/export.py` | Optional read-only tab exporter (local CSV bundle or opt-in Google Sheets push) |
 | `scripts/discover_banks.py`, `scripts/inspect_banks.py` | On-demand CLI to search and inspect Enable Banking providers |
 | `warehouse/` | Core engine: `config`, `schema`, `ingest`, `matching`, `rules`, `redact`, `sync`, `notify`, `query`, `mcp_server`, `export`, `cli`, `setup_wizard`, `web_ui` |
-| `connectors/` | Modular read-only file connectors: `trade_republic`, `bank_files` (CSV & CAMT.053), `manual_assets`, `market_prices`, `fx_rates` |
+| `connectors/` | Modular read-only connectors: `trade_republic`, `bank_files` (CSV & CAMT.053), `gmail` (read-only Gmail API & local `.eml`/`.json` receipts), `manual_assets`, `market_prices`, `fx_rates` |
 | `pyproject.toml`, `Dockerfile` | Standard Python package (`moneyvault` CLI entrypoint) and non-root container image |
-| `tests/*_offline.py` | 9 synthetic offline test suites (zero real keys or network calls required) |
+| `tests/*_offline.py` | 10 synthetic offline test suites (zero real keys or network calls required) |

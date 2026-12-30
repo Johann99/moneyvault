@@ -79,6 +79,21 @@ TABLE_STATEMENTS = [
         PRIMARY KEY (provider, file_sha256, row_num)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS raw.email_messages (
+        provider VARCHAR NOT NULL,
+        message_id VARCHAR NOT NULL,
+        thread_id VARCHAR,
+        received_at VARCHAR,
+        sender VARCHAR,
+        subject VARCHAR,
+        snippet VARCHAR,
+        payload_json VARCHAR NOT NULL,
+        source_ref VARCHAR NOT NULL,
+        ingested_at TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY (provider, message_id)
+    )
+    """,
     # --- Schicht 2: Normalisierte, historisierte Daten ---
     "CREATE SCHEMA IF NOT EXISTS normalized",
     """
@@ -280,12 +295,49 @@ TABLE_STATEMENTS = [
     CREATE TABLE IF NOT EXISTS normalized.transaction_annotations (
         tx_key VARCHAR PRIMARY KEY,
         category VARCHAR,
+        merchant_alias VARCHAR,
         tags_json VARCHAR,
         note VARCHAR,
         is_tax_relevant BOOLEAN NOT NULL DEFAULT FALSE,
         matched_rule VARCHAR,
         source VARCHAR NOT NULL,
         updated_at TIMESTAMPTZ NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS normalized.receipt_context (
+        context_id VARCHAR PRIMARY KEY,
+        provider VARCHAR NOT NULL,
+        message_id VARCHAR NOT NULL,
+        thread_id VARCHAR,
+        event_date DATE,
+        received_at VARCHAR,
+        sender_name VARCHAR,
+        sender_email VARCHAR,
+        sender_domain VARCHAR,
+        subject VARCHAR,
+        doc_type VARCHAR NOT NULL,
+        merchant_hint VARCHAR,
+        amount DECIMAL(18, 2),
+        currency VARCHAR,
+        order_id VARCHAR,
+        items_summary VARCHAR,
+        snippet VARCHAR,
+        content_hash VARCHAR NOT NULL,
+        first_seen_at TIMESTAMPTZ NOT NULL,
+        last_seen_at TIMESTAMPTZ NOT NULL,
+        version_count INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS normalized.transaction_context_links (
+        tx_key VARCHAR NOT NULL,
+        context_id VARCHAR NOT NULL,
+        match_reason VARCHAR NOT NULL,
+        confidence VARCHAR NOT NULL,
+        created_by VARCHAR NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY (tx_key, context_id)
     )
     """,
 ]
@@ -303,6 +355,7 @@ MIGRATION_STATEMENTS = [
     "ALTER TABLE normalized.transaction_history ADD COLUMN IF NOT EXISTS fx_rate DECIMAL(18, 6)",
     "ALTER TABLE normalized.transaction_history ADD COLUMN IF NOT EXISTS fx_unit_currency VARCHAR",
     "ALTER TABLE normalized.transaction_history ADD COLUMN IF NOT EXISTS fx_rate_type VARCHAR",
+    "ALTER TABLE normalized.transaction_annotations ADD COLUMN IF NOT EXISTS merchant_alias VARCHAR",
 ]
 
 # --- Schicht 3: Analytische Modelle ---
@@ -336,6 +389,57 @@ VIEW_STATEMENTS = [
     """,
     """
     CREATE OR REPLACE VIEW analytics.booked_transactions AS
+    WITH ranked_context AS (
+        SELECT
+            l.tx_key,
+            rc.context_id,
+            rc.doc_type,
+            rc.merchant_hint,
+            rc.order_id,
+            COALESCE(NULLIF(TRIM(rc.items_summary), ''), NULLIF(TRIM(rc.subject), '')) AS summary_piece,
+            l.confidence,
+            ROW_NUMBER() OVER (
+                PARTITION BY l.tx_key
+                ORDER BY
+                    CASE l.confidence WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
+                    rc.event_date DESC NULLS LAST,
+                    rc.context_id ASC
+            ) AS rn
+        FROM normalized.transaction_context_links l
+        JOIN normalized.receipt_context rc ON rc.context_id = l.context_id
+    ),
+    tx_context AS (
+        SELECT
+            tx_key,
+            COUNT(*) AS context_count,
+            MAX(CASE WHEN rn = 1 THEN doc_type END) AS context_doc_type,
+            MAX(CASE WHEN rn = 1 THEN merchant_hint END) AS context_merchant,
+            MAX(CASE WHEN rn = 1 THEN order_id END) AS context_order_id,
+            MAX(CASE WHEN rn = 1 THEN confidence END) AS context_confidence,
+            STRING_AGG(
+                DISTINCT CASE
+                    WHEN summary_piece IS NOT NULL AND order_id IS NOT NULL
+                        THEN '[' || doc_type || '] ' || summary_piece || ' (#' || order_id || ')'
+                    WHEN summary_piece IS NOT NULL
+                        THEN '[' || doc_type || '] ' || summary_piece
+                    WHEN order_id IS NOT NULL
+                        THEN '[' || doc_type || '] #' || order_id
+                    ELSE '[' || doc_type || ']'
+                END,
+                ' | '
+                ORDER BY CASE
+                    WHEN summary_piece IS NOT NULL AND order_id IS NOT NULL
+                        THEN '[' || doc_type || '] ' || summary_piece || ' (#' || order_id || ')'
+                    WHEN summary_piece IS NOT NULL
+                        THEN '[' || doc_type || '] ' || summary_piece
+                    WHEN order_id IS NOT NULL
+                        THEN '[' || doc_type || '] #' || order_id
+                    ELSE '[' || doc_type || ']'
+                END
+            ) AS context_summary
+        FROM ranked_context
+        GROUP BY tx_key
+    )
     SELECT
         t.*,
         EXISTS (
@@ -364,11 +468,20 @@ VIEW_STATEMENTS = [
               AND l.link_type = 'credit_card_settlement'
         ) AS is_credit_card_settlement,
         ann.category,
+        ann.merchant_alias,
+        COALESCE(NULLIF(TRIM(ann.merchant_alias), ''), t.counterparty_name) AS display_merchant,
         ann.tags_json,
         ann.note AS annotation_note,
-        COALESCE(ann.is_tax_relevant, FALSE) AS is_tax_relevant
+        COALESCE(ann.is_tax_relevant, FALSE) AS is_tax_relevant,
+        COALESCE(ctx.context_count, 0) AS context_count,
+        ctx.context_doc_type,
+        ctx.context_merchant,
+        ctx.context_order_id,
+        ctx.context_confidence,
+        ctx.context_summary
     FROM normalized.transactions t
     LEFT JOIN normalized.transaction_annotations ann ON ann.tx_key = t.tx_key
+    LEFT JOIN tx_context ctx ON ctx.tx_key = t.tx_key
     WHERE t.status = 'BOOK'
     """,
     """
@@ -654,8 +767,8 @@ VIEW_STATEMENTS = [
     CREATE OR REPLACE VIEW analytics.recurring_payments AS
     WITH base AS (
         SELECT
-            LOWER(TRIM(COALESCE(NULLIF(TRIM(counterparty_name), ''), NULLIF(TRIM(remittance_text), '')))) AS merchant_key,
-            COALESCE(NULLIF(TRIM(counterparty_name), ''), NULLIF(TRIM(remittance_text), '')) AS display_name,
+            LOWER(TRIM(COALESCE(NULLIF(TRIM(display_merchant), ''), NULLIF(TRIM(remittance_text), '')))) AS merchant_key,
+            COALESCE(NULLIF(TRIM(display_merchant), ''), NULLIF(TRIM(remittance_text), '')) AS display_name,
             currency,
             direction,
             signed_amount,
@@ -667,7 +780,7 @@ VIEW_STATEMENTS = [
           AND NOT is_excluded_funding_leg
           AND NOT is_depot_funding
           AND NOT is_credit_card_settlement
-          AND COALESCE(NULLIF(TRIM(counterparty_name), ''), NULLIF(TRIM(remittance_text), '')) IS NOT NULL
+          AND COALESCE(NULLIF(TRIM(display_merchant), ''), NULLIF(TRIM(remittance_text), '')) IS NOT NULL
     ),
     grouped AS (
         SELECT
@@ -745,7 +858,7 @@ VIEW_STATEMENTS = [
     """
     CREATE OR REPLACE VIEW analytics.merchant_summary AS
     SELECT
-        COALESCE(NULLIF(TRIM(counterparty_name), ''), '(Unknown)') AS merchant_name,
+        COALESCE(NULLIF(TRIM(display_merchant), ''), '(Unknown)') AS merchant_name,
         currency,
         MAX(category) AS category,
         COUNT(*) AS tx_count,
@@ -763,6 +876,53 @@ VIEW_STATEMENTS = [
       AND NOT is_credit_card_settlement
     GROUP BY 1, 2
     ORDER BY total_spent DESC, merchant_name
+    """,
+    """
+    CREATE OR REPLACE VIEW analytics.unmapped_merchants AS
+    SELECT
+        counterparty_name,
+        currency,
+        COUNT(*) AS tx_count,
+        CAST(COALESCE(SUM(CASE WHEN signed_amount < 0 THEN -signed_amount ELSE 0 END), 0) AS DECIMAL(18, 2)) AS total_spent,
+        CAST(COALESCE(SUM(CASE WHEN signed_amount > 0 THEN signed_amount ELSE 0 END), 0) AS DECIMAL(18, 2)) AS total_received,
+        MIN(effective_date) AS first_date,
+        MAX(effective_date) AS last_date,
+        STRING_AGG(DISTINCT provider, ', ' ORDER BY provider) AS providers,
+        MAX(remittance_text) AS sample_remittance
+    FROM analytics.booked_transactions
+    WHERE effective_date IS NOT NULL
+      AND NOT is_internal_transfer
+      AND NOT is_excluded_funding_leg
+      AND NOT is_depot_funding
+      AND NOT is_credit_card_settlement
+      AND NULLIF(TRIM(counterparty_name), '') IS NOT NULL
+      AND NULLIF(TRIM(category), '') IS NULL
+      AND NULLIF(TRIM(merchant_alias), '') IS NULL
+    GROUP BY 1, 2
+    ORDER BY tx_count DESC, total_spent DESC, counterparty_name
+    """,
+    """
+    CREATE OR REPLACE VIEW analytics.unmatched_receipts AS
+    SELECT
+        rc.context_id,
+        rc.provider,
+        rc.event_date,
+        rc.doc_type,
+        rc.merchant_hint,
+        rc.sender_name,
+        rc.sender_domain,
+        rc.amount,
+        rc.currency,
+        rc.order_id,
+        rc.items_summary,
+        rc.subject
+    FROM normalized.receipt_context rc
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM normalized.transaction_context_links l
+        WHERE l.context_id = rc.context_id
+    )
+    ORDER BY rc.event_date DESC NULLS LAST, rc.context_id
     """,
     """
     CREATE OR REPLACE VIEW analytics.spending_by_category AS

@@ -8,9 +8,9 @@ Defined in [warehouse/schema.py](../warehouse/schema.py) and populated by [wareh
 
 | Layer | Tables / Views | Purpose |
 |---|---|---|
-| `raw` | `import_runs`, `account_runs`, `balance_snapshots`, `transaction_pages`, `file_imports`, `security_import_rows` | Verbatim source payloads with full provenance and completeness status |
-| `normalized` | `accounts`, `balances`, `transactions`, `transaction_history`, `transaction_links`, `security_transactions`, `security_transaction_history`, `fx_rates`, `manual_assets`, `security_prices`, `transaction_annotations` | Unified, historized accounts, balances, bank transactions (incl. bank FX metadata), depot events, non-destructive links, rules/annotations, manual assets, prices, and opt-in FX rates |
-| `analytics` | `latest_balances`, `booked_transactions`, `monthly_cashflow`, `net_worth_by_date`, `depot_positions`, `depot_valuation`, `depot_cash_summary`, `depot_annual_tax_summary`, `total_net_worth`, `recurring_payments`, `merchant_summary`, `spending_by_category`, `transactions_eur_approx`, `monthly_cashflow_eur_approx`, `net_worth_eur_approx` | Ready-to-query views excluding internal transfers, PayPal funding legs, depot funding transfers, and credit card settlements |
+| `raw` | `import_runs`, `account_runs`, `balance_snapshots`, `transaction_pages`, `file_imports`, `security_import_rows`, `email_messages` | Verbatim source payloads with full provenance and completeness status |
+| `normalized` | `accounts`, `balances`, `transactions`, `transaction_history`, `transaction_links`, `security_transactions`, `security_transaction_history`, `fx_rates`, `manual_assets`, `security_prices`, `transaction_annotations`, `receipt_context`, `transaction_context_links` | Unified, historized accounts, balances, bank transactions (incl. bank FX metadata), depot events, non-destructive links, rules/aliases/annotations, email receipt context & links, manual assets, prices, and opt-in FX rates |
+| `analytics` | `latest_balances`, `booked_transactions`, `monthly_cashflow`, `net_worth_by_date`, `depot_positions`, `depot_valuation`, `depot_cash_summary`, `depot_annual_tax_summary`, `total_net_worth`, `recurring_payments`, `merchant_summary`, `unmapped_merchants`, `unmatched_receipts`, `spending_by_category`, `transactions_eur_approx`, `monthly_cashflow_eur_approx`, `net_worth_eur_approx` | Ready-to-query views excluding internal transfers, PayPal funding legs, depot funding transfers, and credit card settlements, enriched with `display_merchant` and linked receipt context |
 
 ## Key Design Rules
 
@@ -29,8 +29,9 @@ Defined in [warehouse/schema.py](../warehouse/schema.py) and populated by [wareh
    - `paypal_funding` (`funding_leg` vs. `merchant_leg`)
    - `depot_funding` (checking account ↔ brokerage cash deposits/withdrawals)
    - `credit_card_settlement` (checking account ↔ monthly credit card statement repayment)
-6. **Declarative rules & annotations ([warehouse/rules.py](../warehouse/rules.py))**: Local `rules.json` and `annotations.json` populate `normalized.transaction_annotations` without altering raw or normalized bookings; manual annotations always win over automatic rules.
-7. **Incremental sync with overlap buffer ([warehouse/sync.py](../warehouse/sync.py), [scripts/sync.py](../scripts/sync.py))**: Computes each provider's `date_from` from the most conservative completed account watermark minus an overlap buffer (default: 7 days), applies local rules if present, and optionally checks expiring/expired bank consents.
+6. **Declarative rules, merchant aliases & annotations ([warehouse/rules.py](../warehouse/rules.py))**: Local `rules.json` and `annotations.json` populate `normalized.transaction_annotations` (including `merchant_alias` → `display_merchant`) without altering raw or normalized bookings; manual annotations always win over automatic rules, and `analytics.unmapped_merchants` highlights cryptic counterparties still awaiting aliases/categories.
+7. **Optional read-only email/Gmail receipt context ([connectors/gmail.py](../connectors/gmail.py), [docs/GMAIL.md](GMAIL.md))**: Ingests local `.json`/`.jsonl`/`.eml` receipts or opt-in read-only Gmail API messages into `raw.email_messages` → `normalized.receipt_context` and non-destructively links them to booked transactions via `normalized.transaction_context_links`, enriching `analytics.booked_transactions` (`context_summary`, `context_order_id`, `context_doc_type`) and exposing open/unmatched items in `analytics.unmatched_receipts`.
+8. **Incremental sync with overlap buffer ([warehouse/sync.py](../warehouse/sync.py), [scripts/sync.py](../scripts/sync.py))**: Computes each provider's `date_from` from the most conservative completed account watermark minus an overlap buffer (default: 7 days), applies local rules if present, refreshes local receipt-context links if receipts exist, and optionally checks expiring/expired bank consents.
 
 ## Commands & Tests
 

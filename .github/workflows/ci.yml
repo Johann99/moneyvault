@@ -47,3 +47,4 @@ jobs:
           python tests/setup_ui_offline.py
           python tests/fx_and_connectors_offline.py
           python tests/llm_ecosystem_offline.py
+          python tests/context_and_gmail_offline.py

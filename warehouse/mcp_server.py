@@ -200,6 +200,13 @@ PROMPTS: List[Dict[str, Any]] = [
         "description": "Inspect foreign-currency card/bank transactions and recorded bank exchange rates.",
         "arguments": [],
     },
+    {
+        "name": "resolve-merchants",
+        "description": "Identify cryptic bank counterparties (e.g. franchisee names) and draft rules.json entries with merchant_alias and category.",
+        "arguments": [
+            {"name": "limit", "description": "Max unmapped merchants to inspect (default 30)", "required": False}
+        ],
+    },
 ]
 
 
@@ -239,13 +246,25 @@ def _render_prompt(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         text = (
             f"Use run_sql on analytics.booked_transactions for the last {days} days (excluding internal "
             "transfers, PayPal funding legs, depot transfers, and credit card settlements) to list online "
-            "shopping outflows and match them against any incoming refunds from the same merchants."
+            "shopping outflows (including display_merchant and context_summary) and match them against "
+            "incoming refunds from the same merchants. Also query analytics.unmatched_receipts "
+            "WHERE doc_type IN ('refund', 'return') to highlight expected refunds not yet booked on any bank account."
         )
     elif name == "fx-fee-audit":
         text = (
             "Use run_sql on analytics.booked_transactions WHERE original_currency IS NOT NULL OR "
             "currency <> 'EUR' to review foreign-currency transactions, compare recorded bank fx_rate "
             "and original_amount against booked signed_amount, and summarize total foreign-currency spend."
+        )
+    elif name == "resolve-merchants":
+        limit = arguments.get("limit") or "30"
+        text = (
+            f"Use run_sql to query `SELECT * FROM analytics.unmapped_merchants LIMIT {limit}`. "
+            "For each cryptic legal or franchisee counterparty name (for example local grocery franchisees, "
+            "payment processors, or abbreviated POS terminals), infer the likely human-readable brand name "
+            "(merchant_alias) and spending category based on the counterparty_name, sample_remittance, and amounts. "
+            "Mark uncertain guesses clearly and ask the user to confirm them. Output a clean JSON snippet compatible "
+            "with ~/.config/moneyvault/rules.json using `match.counterparty_contains` and `set.merchant_alias` + `set.category`."
         )
     else:
         raise QueryError(f"Unbekannter Prompt: {name}")

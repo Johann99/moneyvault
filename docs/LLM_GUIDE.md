@@ -50,7 +50,7 @@ Zero extra packages required (pure Python 3.9+ `stdio` JSON-RPC 2.0). Opens the 
 | Tool | `get_spending_by_category` | Monthly income/expenses grouped by rule-assigned or manual category |
 | Tool | `get_total_net_worth` | Combined bank + depot + manual assets/liabilities (native per currency + optional `include_eur_approx=true`) |
 | Resource | `finance://schema` | Self-describing schema and query guidance JSON |
-| Prompts | `monthly-review`, `subscription-audit`, `tax-prep-de`, `net-worth-check`, `refund-check`, `fx-fee-audit` | Curated MCP prompt templates enforcing the MoneyVault data contract |
+| Prompts | `monthly-review`, `subscription-audit`, `tax-prep-de`, `net-worth-check`, `refund-check`, `fx-fee-audit`, `resolve-merchants` | Curated MCP prompt templates enforcing the MoneyVault data contract |
 
 ---
 
@@ -63,6 +63,8 @@ Zero extra packages required (pure Python 3.9+ `stdio` JSON-RPC 2.0). Opens the 
 .venv/bin/python scripts/query.py recurring --direction DBIT
 .venv/bin/python scripts/query.py categories --from 2026-01
 .venv/bin/python scripts/query.py net-worth --eur-approx
+.venv/bin/python scripts/query.py unmapped-merchants --limit 30
+.venv/bin/python scripts/query.py unmatched-receipts --doc-type refund
 .venv/bin/python scripts/query.py depot
 .venv/bin/python scripts/query.py sql "SELECT month, effective_income, effective_expense, effective_net FROM analytics.monthly_cashflow"
 ```
@@ -88,7 +90,38 @@ Use [scripts/export.py](../scripts/export.py) (or `moneyvault export`) to mirror
    Query `analytics.booked_transactions` with `WHERE NOT is_internal_transfer AND NOT is_excluded_funding_leg AND NOT is_depot_funding AND NOT is_credit_card_settlement`. Original rows in `normalized.transactions` are untouched.
 2. **Date column**:  
    Always use **`effective_date`** (not `booking_date`), because some providers (e.g. PayPal) only supply `transaction_date`.
-3. **Amounts & FX honesty**:  
+3. **Merchant clarity & email receipt context**:
+   - Always prefer **`display_merchant`** over raw `counterparty_name` — it automatically uses your `merchant_alias` from `~/.config/moneyvault/rules.json` / `annotations.json` when present (e.g. mapping a cryptic franchisee legal name to `"REWE Kaufpark"`).
+   - Check **`context_summary`**, **`context_doc_type`**, and **`context_order_id`** on `analytics.booked_transactions` for linked email receipts, order details, invoices, or refunds.
+   - Query **`analytics.unmapped_merchants`** to find cryptic counterparties still missing a `merchant_alias` or `category`, and **`analytics.unmatched_receipts`** to spot expected refunds not yet booked.
+4. **Amounts & FX honesty**:  
    `signed_amount` is `DECIMAL(18, 2)` (`< 0` expense, `> 0` income). Core views are strictly native per currency. When querying `*_eur_approx` views, always check and report `has_approximated_fx`, `approx_share_pct`, `unconverted_count`, and `fx_disclosure`.
-4. **Depot data**:  
+5. **Depot data**:  
    Use `analytics.depot_positions`, `analytics.depot_valuation` (check `has_market_price`), and `analytics.depot_annual_tax_summary`.
+
+---
+
+## Prompt Recipe: Resolve Cryptic Merchants into `rules.json`
+
+German/EU bank statements frequently list local franchisees or payment processors instead of brand names (e.g. `"Nordstadt Handel KG"` instead of `"REWE Kaufpark"`). Run the built-in MCP prompt **`resolve-merchants`** — or paste this prompt into any LLM connected via CLI/Sheets:
+
+> Inspect `analytics.unmapped_merchants` (top 30 by frequency and spend). For each cryptic legal or franchisee counterparty name, suggest a human-readable `merchant_alias` and `category` based on `counterparty_name`, `sample_remittance`, and typical amounts. Flag any uncertain guesses so I can confirm them, and output a valid JSON array ready to paste into `~/.config/moneyvault/rules.json`.
+
+Example entry in `~/.config/moneyvault/rules.json`:
+
+```json
+{
+  "rules": [
+    {
+      "name": "rewe_local_franchisee",
+      "match": { "counterparty_contains": ["nordstadt handel"] },
+      "set": {
+        "merchant_alias": "REWE Kaufpark",
+        "category": "Groceries"
+      }
+    }
+  ]
+}
+```
+
+Apply once with `.venv/bin/python -m warehouse.cli rules` (or automatically on every `scripts/sync.py`), and `display_merchant`, `analytics.merchant_summary`, `analytics.recurring_payments`, and `data_transactions` exports immediately reflect the clean name.

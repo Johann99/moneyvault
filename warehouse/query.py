@@ -266,14 +266,37 @@ def warehouse_overview(
     ).fetchall()
     links = [{"link_type": r[0], "confidence": r[1], "pair_count": r[2]} for r in link_rows]
 
+    ctx_rows = con.execute(
+        """
+        SELECT
+            rc.doc_type,
+            COUNT(*) AS total_count,
+            COUNT(DISTINCT l.context_id) AS linked_count
+        FROM normalized.receipt_context rc
+        LEFT JOIN normalized.transaction_context_links l ON l.context_id = rc.context_id
+        GROUP BY 1
+        ORDER BY 1
+        """
+    ).fetchall()
+    receipt_context = [
+        {"doc_type": r[0], "total_count": r[1], "linked_count": r[2]} for r in ctx_rows
+    ]
+    unmapped_merchants_count = con.execute(
+        "SELECT COUNT(*) FROM analytics.unmapped_merchants"
+    ).fetchone()[0]
+
     result: Dict[str, Any] = {
         "bank_providers": bank_providers,
         "depot_providers": depot_providers,
         "transaction_links": links,
+        "receipt_context": receipt_context,
+        "unmapped_merchants_count": unmapped_merchants_count,
         "schema": _schema_catalog(con),
         "guidance": [
             "For spending and income analysis, prefer analytics.booked_transactions with WHERE NOT is_internal_transfer AND NOT is_excluded_funding_leg AND NOT is_depot_funding AND NOT is_credit_card_settlement.",
             "Always use effective_date (not booking_date), as some providers like PayPal only supply transaction_date.",
+            "Prefer display_merchant (uses merchant_alias from rules.json/annotations.json when set, falling back to counterparty_name) and check context_summary / context_order_id / context_doc_type for linked email receipts, orders, invoices, or refunds.",
+            "Use analytics.unmapped_merchants to spot cryptic legal/franchisee counterparties missing a merchant_alias or category, and analytics.unmatched_receipts to catch missing refunds or unmatched orders.",
             "Use analytics.monthly_cashflow for native per-currency totals, analytics.recurring_payments for subscriptions, analytics.spending_by_category for rule-tagged categories, and analytics.total_net_worth for combined bank/depot/manual net worth.",
             "Consolidated EUR views (analytics.monthly_cashflow_eur_approx, analytics.net_worth_eur_approx) always report has_approximated_fx, approx_share_pct, and fx_disclosure; always communicate any ECB reference-rate approximation clearly to the user.",
             "Amounts are signed DECIMAL values (negative = outflow/expense, positive = inflow/income).",
@@ -483,4 +506,45 @@ def get_total_net_worth(
     if include_eur_approx:
         approx = run_readonly_sql(con, "SELECT * FROM analytics.net_worth_eur_approx", max_rows=10)
         result["consolidated_eur_approx"] = approx["rows"][0] if approx["rows"] else None
+    return redact_payload(result, mode=mode)
+
+
+def get_unmapped_merchants(
+    con: duckdb.DuckDBPyConnection,
+    limit: int = 50,
+    redact_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    mode = _validate_redact_mode(redact_mode)
+    cap = max(1, min(int(limit), ABSOLUTE_MAX_ROWS))
+    cursor = con.execute("SELECT * FROM analytics.unmapped_merchants LIMIT ?", [cap])
+    cols = [c[0] for c in (cursor.description or [])]
+    rows = cursor.fetchall()
+    result = {
+        "rows": [{c: _serialize_value(v) for c, v in zip(cols, r)} for r in rows],
+        "row_count": len(rows),
+    }
+    return redact_payload(result, mode=mode)
+
+
+def get_unmatched_receipts(
+    con: duckdb.DuckDBPyConnection,
+    doc_type: Optional[str] = None,
+    limit: int = 100,
+    redact_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    mode = _validate_redact_mode(redact_mode)
+    cap = max(1, min(int(limit), ABSOLUTE_MAX_ROWS))
+    params: List[Any] = []
+    where = ""
+    if doc_type:
+        where = "WHERE doc_type = ?"
+        params.append(doc_type.strip().lower())
+    params.append(cap)
+    cursor = con.execute(f"SELECT * FROM analytics.unmatched_receipts {where} LIMIT ?", params)
+    cols = [c[0] for c in (cursor.description or [])]
+    rows = cursor.fetchall()
+    result = {
+        "rows": [{c: _serialize_value(v) for c, v in zip(cols, r)} for r in rows],
+        "row_count": len(rows),
+    }
     return redact_payload(result, mode=mode)

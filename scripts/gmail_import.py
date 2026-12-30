@@ -1,0 +1,133 @@
+"""Read-only Gmail / local email receipt import & transaction context matching CLI.
+
+Supports:
+- Offline local import from .json, .jsonl, .eml files or directories (--file)
+- Explicit opt-in live read-only Gmail API fetch (--live, strictly gmail.readonly scope)
+- Re-running local receipt-to-transaction matching only (--match-only)
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+from typing import List, Optional
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from connectors.gmail import (  # noqa: E402
+    DEFAULT_GMAIL_QUERY,
+    fetch_gmail_messages,
+    ingest_email_file,
+    ingest_email_records,
+    match_receipt_context,
+)
+from warehouse.config import default_base_dir  # noqa: E402
+from warehouse.ingest import WarehouseError, open_warehouse  # noqa: E402
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    os.umask(0o077)
+    base = default_base_dir()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--db",
+        default=str(base / "warehouse.duckdb"),
+        help="Path to local DuckDB warehouse",
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--file",
+        type=Path,
+        help="Offline import from local .json, .jsonl, .eml file or directory",
+    )
+    mode.add_argument(
+        "--live",
+        action="store_true",
+        help="Explicit opt-in: fetch finance-filtered emails from Gmail API (read-only)",
+    )
+    mode.add_argument(
+        "--match-only",
+        action="store_true",
+        help="Skip ingestion and only recompute receipt-to-transaction links locally",
+    )
+    parser.add_argument(
+        "--provider",
+        help="Optional provider label for --file imports (default: EmailFile)",
+    )
+    parser.add_argument(
+        "--credentials",
+        type=Path,
+        default=base / "gmail-credentials.json",
+        help="Path to Gmail OAuth client secrets JSON (mode 0600, used with --live)",
+    )
+    parser.add_argument(
+        "--token",
+        type=Path,
+        default=base / "gmail-token.json",
+        help="Path to stored Gmail OAuth read-only token JSON (mode 0600, used with --live)",
+    )
+    parser.add_argument(
+        "--query",
+        default=DEFAULT_GMAIL_QUERY,
+        help="Gmail search query for --live (default: finance receipts/invoices/orders/refunds)",
+    )
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=90,
+        help="Lookback window in days for --live (default: 90; 0 disables newer_than filter)",
+    )
+    parser.add_argument(
+        "--max-results",
+        type=int,
+        default=200,
+        help="Maximum Gmail messages to fetch per run (default: 200, max: 1000)",
+    )
+    parser.add_argument(
+        "--no-match",
+        action="store_true",
+        help="Skip automatic receipt-to-transaction context matching after ingestion",
+    )
+    args = parser.parse_args(argv)
+
+    con = open_warehouse(args.db)
+    try:
+        output = {}
+        if args.file:
+            output["import"] = ingest_email_file(
+                con,
+                args.file,
+                provider=args.provider or "EmailFile",
+            )
+        elif args.live:
+            records = fetch_gmail_messages(
+                credentials_path=args.credentials,
+                token_path=args.token,
+                query=args.query,
+                max_results=args.max_results,
+                newer_than_days=(args.days if args.days > 0 else None),
+            )
+            output["import"] = ingest_email_records(
+                con,
+                records,
+                provider="Gmail",
+                source_ref=f"gmail_api:{args.days}d",
+            )
+
+        if not args.no_match or args.match_only:
+            output["context_matching"] = match_receipt_context(con)
+
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        con.close()
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except WarehouseError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1)

@@ -10,6 +10,7 @@ from typing import List, Optional
 
 from connectors.bank_files import ingest_camt053, ingest_generic_csv
 from connectors.fx_rates import ingest_fx_rates
+from connectors.gmail import ingest_email_file, match_receipt_context
 from connectors.manual_assets import ingest_manual_assets
 from connectors.market_prices import ingest_market_prices
 from connectors.trade_republic import ingest_trade_republic_csv
@@ -28,6 +29,8 @@ from warehouse.query import (
     get_recurring_payments,
     get_spending_by_category,
     get_total_net_worth,
+    get_unmapped_merchants,
+    get_unmatched_receipts,
     open_readonly,
     run_readonly_sql,
     warehouse_overview,
@@ -67,6 +70,11 @@ def _build_parser() -> argparse.ArgumentParser:
     q_cat.add_argument("--to", dest="to_month")
     q_nw = q_sub.add_parser("net-worth")
     q_nw.add_argument("--eur-approx", action="store_true")
+    q_unm = q_sub.add_parser("unmapped-merchants")
+    q_unm.add_argument("--limit", type=int, default=50)
+    q_rc = q_sub.add_parser("unmatched-receipts")
+    q_rc.add_argument("--doc-type")
+    q_rc.add_argument("--limit", type=int, default=100)
     q_sql = q_sub.add_parser("sql")
     q_sql.add_argument("sql")
     q_sql.add_argument("--max-rows", type=int, default=DEFAULT_MAX_ROWS)
@@ -108,6 +116,10 @@ def _build_parser() -> argparse.ArgumentParser:
     imp_fx = imp_sub.add_parser("fx-rates", help="Import local ECB/manual FX rates (CSV/JSON)")
     imp_fx.add_argument("file", type=Path)
     imp_fx.add_argument("--source", default="ecb_reference_approx")
+
+    imp_email = imp_sub.add_parser("email", help="Import local email receipts/invoices (.json, .jsonl, .eml, or dir)")
+    imp_email.add_argument("file", type=Path)
+    imp_email.add_argument("--provider", default="EmailFile")
 
     # 4. rules
     p_rules = sub.add_parser("rules", help="Apply declarative tagging/category rules & manual annotations")
@@ -202,6 +214,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     res = get_total_net_worth(
                         con, include_eur_approx=args.eur_approx, redact_mode=redact_mode
                     )
+                elif args.q_cmd == "unmapped-merchants":
+                    res = get_unmapped_merchants(
+                        con, limit=args.limit, redact_mode=redact_mode
+                    )
+                elif args.q_cmd == "unmatched-receipts":
+                    res = get_unmatched_receipts(
+                        con, doc_type=args.doc_type, limit=args.limit, redact_mode=redact_mode
+                    )
                 elif args.q_cmd == "sql":
                     res = run_readonly_sql(
                         con, args.sql, max_rows=args.max_rows, redact_mode=redact_mode
@@ -236,11 +256,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     res = ingest_market_prices(con, args.file, default_source=args.source)
                 elif args.imp_kind == "fx-rates":
                     res = ingest_fx_rates(con, args.file, default_source=args.source)
+                elif args.imp_kind == "email":
+                    res = ingest_email_file(con, args.file, provider=args.provider)
                 else:
                     raise WarehouseError("Unbekannter Import-Typ.")
                 output = {"import": res}
                 if not args.no_match and args.imp_kind in ("trade-republic", "csv", "camt053"):
                     output["matching"] = run_matching(con)
+                if not args.no_match and args.imp_kind in ("email", "csv", "camt053"):
+                    has_receipts = con.execute("SELECT COUNT(*) FROM normalized.receipt_context").fetchone()[0]
+                    if has_receipts:
+                        output["context_matching"] = match_receipt_context(con)
             finally:
                 con.close()
             print(json.dumps(output, ensure_ascii=False, indent=2))

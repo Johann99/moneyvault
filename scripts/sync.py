@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import bankimport as bi  # noqa: E402
+from connectors.gmail import match_receipt_context  # noqa: E402
 from warehouse.config import ConfigError, configured_banks, resolve_bank_config  # noqa: E402
 from warehouse.ingest import ingest_imports_dir, open_warehouse  # noqa: E402
 from warehouse.matching import run_matching  # noqa: E402
@@ -131,6 +132,9 @@ def main() -> int:
         rules_stats = None
         if rules_file.is_file() or annotations_file.is_file():
             rules_stats = apply_rules(con, rules_path=rules_file, annotations_path=annotations_file)
+        context_stats = None
+        if con.execute("SELECT COUNT(*) FROM normalized.receipt_context").fetchone()[0] > 0:
+            context_stats = match_receipt_context(con)
         output = {
             "plans": plans,
             "fetch": fetch_results,
@@ -140,6 +144,8 @@ def main() -> int:
         }
         if rules_stats is not None:
             output["rules"] = rules_stats
+        if context_stats is not None:
+            output["context_matching"] = context_stats
         if args.check_alerts:
             alert_report = evaluate_alerts(bi.BASE, banks, app_id=app_id)
             dispatch = dispatch_alerts(alert_report, channel=args.notify, webhook_url=args.webhook_url)
