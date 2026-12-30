@@ -22,9 +22,10 @@ Pull all your European bank accounts, **PayPal**, and brokerage depots (includin
 ### Built for trust and simplicity
 - **You keep full control of your data**: Raw responses, private keys, sessions, and your DuckDB database live strictly outside Git in `~/.config/moneyvault/` (`0700` / `0600`). Nothing leaves your machine unless you explicitly opt in.
 - **Strictly read-only**: Uses regulated EU Open Banking (AIS) for balances and transaction history only. Your LLM connects through a locked-down `read_only=True` sandbox (`enable_external_access=False`) with zero access to keys or bank sessions.
-- **2,500+ EU banks, PayPal & Trade Republic**: Connects directly to European banks **and PayPal** via [Enable Banking](https://enablebanking.com/) (ING, DKB, C24, N26, Sparkasse, Comdirect, Revolut, PayPal, and more) alongside **Trade Republic** depot support.
-- **Clean numbers out of the box**: Automatic deduplication, change historization, and non-destructive matching for internal transfers and PayPal bank debits — so expenses are never double-counted.
-- **No coding required**: Click through the **local Web UI** (`scripts/ui.py`) or use the **interactive terminal wizard** (`scripts/setup.py`) on **Linux, macOS, or Windows (WSL2)**.
+- **2,500+ EU banks, PayPal, Depots & local files**: Connects directly to European banks **and PayPal** via [Enable Banking](https://enablebanking.com/) alongside **Trade Republic**, **ISO 20022 CAMT.053 XML**, configurable **CSV** (credit cards & history), **manual assets/liabilities**, and optional local **market prices**.
+- **Clean numbers & honest FX**: Automatic deduplication, historization, genuine bank exchange-rate capture, and non-destructive matching for internal transfers, PayPal debits, brokerage funding, and credit card settlements — with explicit approximation disclosure if opt-in reference FX rates are ever used.
+- **Privacy-first LLM docking**: Built-in `stdio` MCP server with curated prompts, deterministic analytics views (`recurring_payments`, `spending_by_category`, `total_net_worth`), declarative tagging rules, and optional `--redact` / `--redact-strict` PII masking for cloud LLMs.
+- **No coding required**: Click through the **local Web UI** (`scripts/ui.py`), use the **interactive terminal wizard** (`scripts/setup.py`), or install the unified `moneyvault` CLI (`pip install -e .` / Docker) on **Linux, macOS, or Windows (WSL2)**.
 
 ---
 
@@ -76,18 +77,25 @@ The wizard walks you through 4 simple steps:
 # Check local status
 .venv/bin/python scripts/setup.py --status
 
-# Sync all active bank sessions incrementally (7-day overlap buffer) + match transfers
-.venv/bin/python scripts/sync.py
+# Sync all active bank sessions incrementally (7-day overlap buffer) + match transfers + apply rules
+.venv/bin/python scripts/sync.py --check-alerts
 
-# Query directly from the terminal (read-only)
+# Query directly from the terminal (read-only, optional --redact for cloud LLMs)
 .venv/bin/python scripts/query.py overview
 .venv/bin/python scripts/query.py cashflow
+.venv/bin/python scripts/query.py recurring --direction DBIT
+.venv/bin/python scripts/query.py net-worth
 
-# Run the local read-only MCP server (stdio) for any MCP-compatible LLM client
-.venv/bin/python -m warehouse.mcp_server --db ~/.config/moneyvault/warehouse.duckdb
+# Run the local read-only MCP server (stdio, optional --redact / --redact-strict)
+.venv/bin/python -m warehouse.mcp_server --db ~/.config/moneyvault/warehouse.duckdb --redact
 
-# Optional: export clean summary tabs to local CSV or Google Sheets
+# Optional: export to CSV tabs, Google Sheets, Beancount, hledger, or Actual/Firefly CSV
 .venv/bin/python scripts/export.py --out-dir ~/.config/moneyvault/exports
+.venv/bin/python scripts/export.py --format beancount --out-file ~/.config/moneyvault/exports/ledger.beancount
+
+# Unified CLI (after `pip install -e .` or via `python -m warehouse.cli`)
+.venv/bin/python -m warehouse.cli import camt053 statement.xml --provider DKB
+.venv/bin/python -m warehouse.cli alerts
 ```
 
 ---
@@ -142,6 +150,7 @@ The wizard walks you through 4 simple steps:
 | `scripts/query.py` | Strictly read-only query CLI (`overview`, `balances`, `cashflow`, `depot`, `sql`) |
 | `scripts/export.py` | Optional read-only tab exporter (local CSV bundle or opt-in Google Sheets push) |
 | `scripts/discover_banks.py`, `scripts/inspect_banks.py` | On-demand CLI to search and inspect Enable Banking providers |
-| `warehouse/` | Core engine: `config`, `schema`, `ingest`, `matching`, `sync`, `query`, `mcp_server`, `export`, `setup_wizard`, `web_ui` |
-| `connectors/trade_republic.py` | File-based read-only connector for Trade Republic CSV exports |
-| `tests/*_offline.py` | 7 synthetic offline test suites (zero real keys or network calls required) |
+| `warehouse/` | Core engine: `config`, `schema`, `ingest`, `matching`, `rules`, `redact`, `sync`, `notify`, `query`, `mcp_server`, `export`, `cli`, `setup_wizard`, `web_ui` |
+| `connectors/` | Modular read-only file connectors: `trade_republic`, `bank_files` (CSV & CAMT.053), `manual_assets`, `market_prices`, `fx_rates` |
+| `pyproject.toml`, `Dockerfile` | Standard Python package (`moneyvault` CLI entrypoint) and non-root container image |
+| `tests/*_offline.py` | 9 synthetic offline test suites (zero real keys or network calls required) |

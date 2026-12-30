@@ -2,13 +2,13 @@
 
 Öffnet warehouse.duckdb je Abfrage mit read_only=True und enable_external_access=False,
 sodass weder Schreibzugriffe noch Zugriffe auf lokale Schlüssel oder Sitzungsdateien möglich sind.
+Unterstützt Tools, Resources, kuratierte Prompts und optionalen PII-Redaktionsmodus (--redact).
 """
 
 import argparse
 import json
-from pathlib import Path
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from warehouse.config import default_base_dir
 from warehouse.query import (
@@ -17,12 +17,15 @@ from warehouse.query import (
     get_balances,
     get_depot_summary,
     get_monthly_cashflow,
+    get_recurring_payments,
+    get_spending_by_category,
+    get_total_net_worth,
     open_readonly,
     run_readonly_sql,
     warehouse_overview,
 )
 
-SERVER_INFO = {"name": "moneyvault", "version": "0.1.0"}
+SERVER_INFO = {"name": "moneyvault", "version": "0.2.0"}
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
@@ -70,7 +73,57 @@ TOOLS = [
         "name": "get_monthly_cashflow",
         "description": (
             "Returns monthly income, expenses, and net cashflow from analytics.monthly_cashflow "
-            "(excluding internal transfers and PayPal funding legs)."
+            "(strictly native per currency, excluding internal transfers, PayPal funding legs, "
+            "depot transfers, and credit card settlements). Set include_eur_approx=true to also "
+            "retrieve consolidated EUR figures with explicit FX approximation disclosure."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from_month": {"type": "string", "description": "Start month (YYYY-MM)"},
+                "to_month": {"type": "string", "description": "End month (YYYY-MM)"},
+                "include_eur_approx": {
+                    "type": "boolean",
+                    "description": "Include consolidated EUR view with explicit ECB approximation disclosure",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_depot_summary",
+        "description": (
+            "Returns brokerage positions, optional market valuation, derived cash summary, and "
+            "annual tax summary from analytics.depot_* views."
+        ),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "get_recurring_payments",
+        "description": (
+            "Returns deterministically detected recurring payments/subscriptions with cadence, "
+            "average amount, spread, and estimated annual cost from analytics.recurring_payments."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cadence": {
+                    "type": "string",
+                    "description": "Optional filter: weekly, biweekly, monthly, bimonthly, quarterly, semiannual, yearly, irregular",
+                },
+                "direction": {
+                    "type": "string",
+                    "description": "Optional filter: DBIT (outflows) or CRDT (inflows)",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_spending_by_category",
+        "description": (
+            "Returns monthly income/expense breakdown by rule-assigned or manual category from "
+            "analytics.spending_by_category."
         ),
         "inputSchema": {
             "type": "object",
@@ -82,12 +135,22 @@ TOOLS = [
         },
     },
     {
-        "name": "get_depot_summary",
+        "name": "get_total_net_worth",
         "description": (
-            "Returns brokerage positions, derived cash summary, and annual tax summary "
-            "from the analytics.depot_* views."
+            "Returns total net worth broken down natively by currency and component (bank, depot_cash, "
+            "depot_securities, manual_asset, manual_liability). Set include_eur_approx=true to also "
+            "include consolidated EUR summary with explicit FX disclosure."
         ),
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_eur_approx": {
+                    "type": "boolean",
+                    "description": "Include consolidated EUR total with explicit FX approximation disclosure",
+                }
+            },
+            "additionalProperties": False,
+        },
     },
 ]
 
@@ -100,32 +163,155 @@ RESOURCES = [
     }
 ]
 
+PROMPTS: List[Dict[str, Any]] = [
+    {
+        "name": "monthly-review",
+        "description": "Summarize cleaned monthly income, spending, savings rate, categories, and anomalies.",
+        "arguments": [
+            {"name": "month", "description": "Optional target month (YYYY-MM)", "required": False}
+        ],
+    },
+    {
+        "name": "subscription-audit",
+        "description": "Find all recurring subscriptions, memberships, and fixed contracts with annual cost.",
+        "arguments": [],
+    },
+    {
+        "name": "tax-prep-de",
+        "description": "Prepare German tax summary: dividends, interest, withheld tax, and tax-relevant expenses.",
+        "arguments": [
+            {"name": "year", "description": "Tax year (YYYY), e.g. 2026", "required": False}
+        ],
+    },
+    {
+        "name": "net-worth-check",
+        "description": "Summarize total net worth across banks, depots (with valuation), and manual assets/liabilities.",
+        "arguments": [],
+    },
+    {
+        "name": "refund-check",
+        "description": "List recent online purchases and check whether expected refunds have arrived.",
+        "arguments": [
+            {"name": "days", "description": "Lookback window in days (default 60)", "required": False}
+        ],
+    },
+    {
+        "name": "fx-fee-audit",
+        "description": "Inspect foreign-currency card/bank transactions and recorded bank exchange rates.",
+        "arguments": [],
+    },
+]
 
-def _call_tool(db_path: str, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+
+def _render_prompt(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    if name == "monthly-review":
+        month = arguments.get("month")
+        scope = f"for {month}" if month else "for the most recent complete months"
+        text = (
+            f"Call warehouse_overview, get_monthly_cashflow, and get_spending_by_category {scope}. "
+            "Summarize true income, true expenses, savings rate, top spending categories, and highlight "
+            "unusual spikes. Exclude internal transfers, PayPal funding legs, depot transfers, and "
+            "credit card settlements. Keep currencies separate unless explicitly disclosing FX approximations."
+        )
+    elif name == "subscription-audit":
+        text = (
+            "Call get_recurring_payments with direction='DBIT'. Group recurring charges into subscriptions, "
+            "utilities/contracts, and insurance. Show cadence, average charge, estimated annual cost, and "
+            "flag any price increases (high amount_spread_pct) or potentially redundant services."
+        )
+    elif name == "tax-prep-de":
+        year = arguments.get("year") or "the last full calendar year"
+        text = (
+            f"Prepare a structured tax checklist for {year}. Call get_depot_summary (annual_tax_summary) "
+            "for interest, dividends, fees, and withheld taxes. Then run_sql on analytics.booked_transactions "
+            "for bookings marked is_tax_relevant=TRUE as well as potential work expenses (Werbungskosten), "
+            "donations (Spenden), and insurance payments, excluding internal transfers and funding legs."
+        )
+    elif name == "net-worth-check":
+        text = (
+            "Call get_total_net_worth (with include_eur_approx=true) and get_depot_summary. Present assets "
+            "and liabilities grouped by component (bank, depot_cash, depot_securities, manual_asset, "
+            "manual_liability). Explicitly note any open depot positions missing a market price and always "
+            "state the fx_disclosure if reference FX rates were used."
+        )
+    elif name == "refund-check":
+        days = arguments.get("days") or "60"
+        text = (
+            f"Use run_sql on analytics.booked_transactions for the last {days} days (excluding internal "
+            "transfers, PayPal funding legs, depot transfers, and credit card settlements) to list online "
+            "shopping outflows and match them against any incoming refunds from the same merchants."
+        )
+    elif name == "fx-fee-audit":
+        text = (
+            "Use run_sql on analytics.booked_transactions WHERE original_currency IS NOT NULL OR "
+            "currency <> 'EUR' to review foreign-currency transactions, compare recorded bank fx_rate "
+            "and original_amount against booked signed_amount, and summarize total foreign-currency spend."
+        )
+    else:
+        raise QueryError(f"Unbekannter Prompt: {name}")
+
+    return {
+        "description": next(p["description"] for p in PROMPTS if p["name"] == name),
+        "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+    }
+
+
+def _call_tool(
+    db_path: str,
+    name: str,
+    arguments: Dict[str, Any],
+    redact_mode: Optional[str] = None,
+) -> Dict[str, Any]:
     con = open_readonly(db_path)
     try:
         if name == "warehouse_overview":
-            return warehouse_overview(con)
+            return warehouse_overview(con, redact_mode=redact_mode)
         if name == "run_sql":
             sql = arguments.get("sql")
             max_rows = arguments.get("max_rows", DEFAULT_MAX_ROWS)
-            return run_readonly_sql(con, sql, max_rows=max_rows)
+            return run_readonly_sql(con, sql, max_rows=max_rows, redact_mode=redact_mode)
         if name == "get_balances":
-            return get_balances(con, provider=arguments.get("provider"))
+            return get_balances(con, provider=arguments.get("provider"), redact_mode=redact_mode)
         if name == "get_monthly_cashflow":
             return get_monthly_cashflow(
                 con,
                 from_month=arguments.get("from_month"),
                 to_month=arguments.get("to_month"),
+                include_eur_approx=bool(arguments.get("include_eur_approx", False)),
+                redact_mode=redact_mode,
             )
         if name == "get_depot_summary":
-            return get_depot_summary(con)
+            return get_depot_summary(con, redact_mode=redact_mode)
+        if name == "get_recurring_payments":
+            return get_recurring_payments(
+                con,
+                cadence=arguments.get("cadence"),
+                direction=arguments.get("direction"),
+                redact_mode=redact_mode,
+            )
+        if name == "get_spending_by_category":
+            return get_spending_by_category(
+                con,
+                from_month=arguments.get("from_month"),
+                to_month=arguments.get("to_month"),
+                redact_mode=redact_mode,
+            )
+        if name == "get_total_net_worth":
+            return get_total_net_worth(
+                con,
+                include_eur_approx=bool(arguments.get("include_eur_approx", False)),
+                redact_mode=redact_mode,
+            )
         raise QueryError(f"Unbekanntes Tool: {name}")
     finally:
         con.close()
 
 
-def handle_request(db_path: str, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def handle_request(
+    db_path: str,
+    message: Dict[str, Any],
+    redact_mode: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """Verarbeitet eine einzelne MCP-JSON-RPC-2.0-Nachricht und gibt die Antwort zurück."""
     method = message.get("method")
     msg_id = message.get("id")
@@ -146,7 +332,7 @@ def handle_request(db_path: str, message: Dict[str, Any]) -> Optional[Dict[str, 
         return ok(
             {
                 "protocolVersion": proto,
-                "capabilities": {"tools": {}, "resources": {}},
+                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                 "serverInfo": SERVER_INFO,
             }
         )
@@ -163,7 +349,7 @@ def handle_request(db_path: str, message: Dict[str, Any]) -> Optional[Dict[str, 
         if not isinstance(name, str) or not isinstance(args, dict):
             return err(-32602, "Ungültige Parameter für tools/call.")
         try:
-            payload = _call_tool(db_path, name, args)
+            payload = _call_tool(db_path, name, args, redact_mode=redact_mode)
             return ok(
                 {
                     "content": [
@@ -188,7 +374,7 @@ def handle_request(db_path: str, message: Dict[str, Any]) -> Optional[Dict[str, 
         if uri != "finance://schema":
             return err(-32602, f"Unbekannte Resource-URI: {uri}")
         try:
-            payload = _call_tool(db_path, "warehouse_overview", {})
+            payload = _call_tool(db_path, "warehouse_overview", {}, redact_mode=redact_mode)
         except QueryError as exc:
             return err(-32000, str(exc))
         return ok(
@@ -203,10 +389,28 @@ def handle_request(db_path: str, message: Dict[str, Any]) -> Optional[Dict[str, 
             }
         )
 
+    if method == "prompts/list":
+        return ok({"prompts": PROMPTS})
+
+    if method == "prompts/get":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if not isinstance(name, str) or not isinstance(args, dict):
+            return err(-32602, "Ungültige Parameter für prompts/get.")
+        try:
+            return ok(_render_prompt(name, args))
+        except QueryError as exc:
+            return err(-32602, str(exc))
+
     return err(-32601, f"Unbekannte Methode: {method}")
 
 
-def serve_stdio(db_path: str, stdin=None, stdout=None) -> int:
+def serve_stdio(
+    db_path: str,
+    stdin=None,
+    stdout=None,
+    redact_mode: Optional[str] = None,
+) -> int:
     in_stream = stdin or sys.stdin
     out_stream = stdout or sys.stdout
     for raw_line in in_stream:
@@ -222,7 +426,7 @@ def serve_stdio(db_path: str, stdin=None, stdout=None) -> int:
                 "error": {"code": -32700, "message": "Ungültiges JSON."},
             }
         else:
-            response = handle_request(db_path, message)
+            response = handle_request(db_path, message, redact_mode=redact_mode)
         if response is not None:
             out_stream.write(json.dumps(response, ensure_ascii=False) + "\n")
             out_stream.flush()
@@ -233,8 +437,19 @@ def main() -> int:
     default_db = str(default_base_dir() / "warehouse.duckdb")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default=default_db, help="Pfad zur lokalen DuckDB-Datei")
+    parser.add_argument(
+        "--redact",
+        action="store_true",
+        help="Optionaler Privacy-Modus: maskiert IBANs, Kontonummern, Hashes und E-Mails",
+    )
+    parser.add_argument(
+        "--redact-strict",
+        action="store_true",
+        help="Strenger Privacy-Modus: pseudonymisiert zusätzlich Gegenpartei-Namen und entfernt Verwendungszwecke",
+    )
     args = parser.parse_args()
-    return serve_stdio(args.db)
+    mode = "strict" if args.redact_strict else ("standard" if args.redact else None)
+    return serve_stdio(args.db, redact_mode=mode)
 
 
 if __name__ == "__main__":

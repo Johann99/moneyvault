@@ -29,14 +29,26 @@ def _parse_date(value: Any) -> Optional[date]:
     return date.fromisoformat(value[:10])
 
 
-def _parse_decimal(value: Any) -> Decimal:
+def _parse_decimal(value: Any, quant: str = "0.01") -> Decimal:
     try:
         dec = Decimal(str(value))
     except (InvalidOperation, ValueError, TypeError) as exc:
         raise WarehouseError("Ungültiger Dezimalbetrag in Rohdaten.") from exc
     if not dec.is_finite():
         raise WarehouseError("Nicht-endlicher Betrag in Rohdaten.")
-    return dec.quantize(Decimal("0.01"))
+    return dec.quantize(Decimal(quant))
+
+
+def _parse_optional_decimal(value: Any, quant: str = "0.01") -> Optional[Decimal]:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        dec = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not dec.is_finite():
+        return None
+    return dec.quantize(Decimal(quant))
 
 
 def _clean_str(value: Any) -> Optional[str]:
@@ -179,6 +191,35 @@ def _normalize_btc(row: Dict[str, Any]) -> Optional[str]:
     return _clean_str(btc)
 
 
+def _normalize_fx(
+    row: Dict[str, Any], direction: str
+) -> Tuple[Optional[Decimal], Optional[str], Optional[Decimal], Optional[str], Optional[str]]:
+    """Extrahiert echte Bank-Wechselkursdaten aus Enable-Banking-Transaktionen (falls vorhanden)."""
+    ex = row.get("exchange_rate")
+    if not isinstance(ex, dict):
+        alt = row.get("currency_exchange")
+        if isinstance(alt, dict):
+            ex = alt
+        elif isinstance(alt, list) and alt and isinstance(alt[0], dict):
+            ex = alt[0]
+        else:
+            return None, None, None, None, None
+
+    fx_rate = _parse_optional_decimal(ex.get("exchange_rate"), "0.000001")
+    fx_unit_currency = _clean_str(ex.get("unit_currency"))
+    fx_rate_type = _clean_str(ex.get("rate_type"))
+
+    orig_amount: Optional[Decimal] = None
+    orig_currency: Optional[str] = None
+    instructed = ex.get("instructed_amount")
+    if isinstance(instructed, dict):
+        orig_currency = _clean_str(instructed.get("currency"))
+        raw_orig = _parse_optional_decimal(instructed.get("amount"), "0.01")
+        if raw_orig is not None:
+            orig_amount = -abs(raw_orig) if direction == "DBIT" else abs(raw_orig)
+    return orig_amount, orig_currency, fx_rate, fx_unit_currency, fx_rate_type
+
+
 def _prepare_transactions(
     account_key: str, provider: str, rows: List[Dict[str, Any]]
 ) -> List[Dict[str, Any]]:
@@ -213,6 +254,7 @@ def _prepare_transactions(
         bank_tx_code = _normalize_btc(row)
         counterparty_name, counterparty_iban = _normalize_counterparty(row, direction)
         remittance_text = _normalize_remittance(row)
+        orig_amount, orig_currency, fx_rate, fx_unit_currency, fx_rate_type = _normalize_fx(row, direction)
 
         if entry_reference and entry_ref_counts[entry_reference] == 1:
             key_strategy = "entry_reference"
@@ -239,23 +281,27 @@ def _prepare_transactions(
             fallback_occ[base_fp] += 1
             tx_key = _sha256(f"fp|{base_fp}|#{fallback_occ[base_fp]}")
 
-        canonical = json.dumps(
-            {
-                "status": status,
-                "booking_date": booking_date.isoformat() if booking_date else None,
-                "transaction_date": transaction_date.isoformat() if transaction_date else None,
-                "value_date": value_date.isoformat() if value_date else None,
-                "direction": direction,
-                "signed_amount": f"{signed_amount:.2f}",
-                "currency": currency,
-                "bank_transaction_code": bank_tx_code,
-                "counterparty_name": counterparty_name,
-                "counterparty_iban": counterparty_iban,
-                "remittance_text": remittance_text,
-            },
-            sort_keys=True,
-            ensure_ascii=False,
-        )
+        canonical_obj: Dict[str, Any] = {
+            "status": status,
+            "booking_date": booking_date.isoformat() if booking_date else None,
+            "transaction_date": transaction_date.isoformat() if transaction_date else None,
+            "value_date": value_date.isoformat() if value_date else None,
+            "direction": direction,
+            "signed_amount": f"{signed_amount:.2f}",
+            "currency": currency,
+            "bank_transaction_code": bank_tx_code,
+            "counterparty_name": counterparty_name,
+            "counterparty_iban": counterparty_iban,
+            "remittance_text": remittance_text,
+        }
+        if any(v is not None for v in (orig_amount, orig_currency, fx_rate, fx_unit_currency, fx_rate_type)):
+            canonical_obj["original_amount"] = f"{orig_amount:.2f}" if orig_amount is not None else None
+            canonical_obj["original_currency"] = orig_currency
+            canonical_obj["fx_rate"] = f"{fx_rate:.6f}" if fx_rate is not None else None
+            canonical_obj["fx_unit_currency"] = fx_unit_currency
+            canonical_obj["fx_rate_type"] = fx_rate_type
+
+        canonical = json.dumps(canonical_obj, sort_keys=True, ensure_ascii=False)
         prepared.append(
             {
                 "tx_key": tx_key,
@@ -272,6 +318,11 @@ def _prepare_transactions(
                 "direction": direction,
                 "signed_amount": signed_amount,
                 "currency": currency,
+                "original_amount": orig_amount,
+                "original_currency": orig_currency,
+                "fx_rate": fx_rate,
+                "fx_unit_currency": fx_unit_currency,
+                "fx_rate_type": fx_rate_type,
                 "bank_transaction_code": bank_tx_code,
                 "counterparty_name": counterparty_name,
                 "counterparty_iban": counterparty_iban,
@@ -481,10 +532,11 @@ def _upsert_transaction(
             INSERT INTO normalized.transactions (
                 tx_key, account_key, provider, key_strategy, entry_reference, transaction_id,
                 status, booking_date, transaction_date, value_date, effective_date, direction,
-                signed_amount, currency, bank_transaction_code, counterparty_name,
+                signed_amount, currency, original_amount, original_currency, fx_rate,
+                fx_unit_currency, fx_rate_type, bank_transaction_code, counterparty_name,
                 counterparty_iban, remittance_text, content_hash,
                 first_seen_run, last_seen_run, version_count
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             """,
             [
                 tx["tx_key"],
@@ -501,6 +553,11 @@ def _upsert_transaction(
                 tx["direction"],
                 tx["signed_amount"],
                 tx["currency"],
+                tx.get("original_amount"),
+                tx.get("original_currency"),
+                tx.get("fx_rate"),
+                tx.get("fx_unit_currency"),
+                tx.get("fx_rate_type"),
                 tx["bank_transaction_code"],
                 tx["counterparty_name"],
                 tx["counterparty_iban"],
@@ -514,10 +571,11 @@ def _upsert_transaction(
             """
             INSERT INTO normalized.transaction_history (
                 tx_key, version_num, status, booking_date, transaction_date, value_date,
-                effective_date, direction, signed_amount, currency, bank_transaction_code,
-                counterparty_name, counterparty_iban, remittance_text, content_hash,
-                observed_in_run, observed_at
-            ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                effective_date, direction, signed_amount, currency, original_amount,
+                original_currency, fx_rate, fx_unit_currency, fx_rate_type,
+                bank_transaction_code, counterparty_name, counterparty_iban, remittance_text,
+                content_hash, observed_in_run, observed_at
+            ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 tx["tx_key"],
@@ -529,6 +587,11 @@ def _upsert_transaction(
                 tx["direction"],
                 tx["signed_amount"],
                 tx["currency"],
+                tx.get("original_amount"),
+                tx.get("original_currency"),
+                tx.get("fx_rate"),
+                tx.get("fx_unit_currency"),
+                tx.get("fx_rate_type"),
                 tx["bank_transaction_code"],
                 tx["counterparty_name"],
                 tx["counterparty_iban"],
@@ -572,10 +635,11 @@ def _upsert_transaction(
             """
             INSERT INTO normalized.transaction_history (
                 tx_key, version_num, status, booking_date, transaction_date, value_date,
-                effective_date, direction, signed_amount, currency, bank_transaction_code,
-                counterparty_name, counterparty_iban, remittance_text, content_hash,
-                observed_in_run, observed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                effective_date, direction, signed_amount, currency, original_amount,
+                original_currency, fx_rate, fx_unit_currency, fx_rate_type,
+                bank_transaction_code, counterparty_name, counterparty_iban, remittance_text,
+                content_hash, observed_in_run, observed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 tx["tx_key"],
@@ -588,6 +652,11 @@ def _upsert_transaction(
                 tx["direction"],
                 tx["signed_amount"],
                 tx["currency"],
+                tx.get("original_amount"),
+                tx.get("original_currency"),
+                tx.get("fx_rate"),
+                tx.get("fx_unit_currency"),
+                tx.get("fx_rate_type"),
                 tx["bank_transaction_code"],
                 tx["counterparty_name"],
                 tx["counterparty_iban"],
@@ -610,6 +679,11 @@ def _upsert_transaction(
                 direction = ?,
                 signed_amount = ?,
                 currency = ?,
+                original_amount = ?,
+                original_currency = ?,
+                fx_rate = ?,
+                fx_unit_currency = ?,
+                fx_rate_type = ?,
                 bank_transaction_code = ?,
                 counterparty_name = ?,
                 counterparty_iban = ?,
@@ -629,6 +703,11 @@ def _upsert_transaction(
                 tx["direction"],
                 tx["signed_amount"],
                 tx["currency"],
+                tx.get("original_amount"),
+                tx.get("original_currency"),
+                tx.get("fx_rate"),
+                tx.get("fx_unit_currency"),
+                tx.get("fx_rate_type"),
                 tx["bank_transaction_code"],
                 tx["counterparty_name"],
                 tx["counterparty_iban"],

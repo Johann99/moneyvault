@@ -238,7 +238,7 @@ def test_readonly_sql_and_mcp(db_path: Path) -> None:
     by_id = {r["id"]: r for r in responses}
     assert by_id[1]["result"]["serverInfo"]["name"] == "moneyvault"
     assert by_id[2]["result"] == {}
-    assert len(by_id[3]["result"]["tools"]) == 5
+    assert len(by_id[3]["result"]["tools"]) == 8
     assert by_id[4]["result"]["resources"][0]["uri"] == "finance://schema"
     assert "ING-DiBa" in by_id[5]["result"]["contents"][0]["text"]
     assert by_id[6]["result"]["isError"] is False

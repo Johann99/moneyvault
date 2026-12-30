@@ -1,6 +1,6 @@
 # Project Status & Roadmap
 
-**Current stage: Early Beta.** Core ingestion, deduplication, matching, MCP server, exporter, and setup wizards are covered by 7 synthetic offline test suites, while live bank testing so far covers C24, N26, PayPal, and Trade Republic. Feedback and provider reports are welcome.
+**Current stage: Early Beta.** Core ingestion, bank FX extraction, explicit multi-currency consolidation, file connectors (Trade Republic, generic CSV, ISO 20022 CAMT.053, manual assets, market prices, local FX rates), cross-account matching, declarative tagging rules, PII redaction, MCP prompts, alerts, open-format exporters, and setup wizards are covered by **9 synthetic offline test suites**, while live bank testing so far covers C24, N26, PayPal, and Trade Republic. Feedback and provider reports are welcome.
 
 ## What Works Today
 
@@ -8,13 +8,15 @@
 |---|---|---|
 | **Enable Banking AIS client** (`scripts/bankimport.py`) | Ready | Supports any EU bank in the Enable Banking directory via local `config.json` or CLI; dynamic maximum consent validity (up to 180 days), confirmed expiry persistence, `identification_hash` metadata, strict HTTPS auth-host allowlist |
 | **Provider validation** | Tested | Verified in production with C24 (German checking + pockets, `entry_reference`), PayPal (`tilisy.enablebanking.com`, `entry_reference`, `transaction_date`), and N26 (multi-space accounts with `identification_hash`, fallback keying without provider IDs) |
-| **Three-layer DuckDB warehouse** (`warehouse/`) | Ready | `raw` → `normalized` → `analytics` with completeness guards, smooth `iban_suffix` → `identification_hash` account migration, transaction historization (`PDNG` → `BOOK`), and 100% idempotent ingestion |
-| **Transfer & PayPal matching** (`warehouse/matching.py`) | Ready | Non-destructive, idempotent `normalized.transaction_links` for internal transfers and PayPal-to-bank funding legs (preserves manual links) |
-| **Incremental sync** (`scripts/sync.py`) | Ready | Watermark-based `date_from` with configurable overlap buffer (default 7 days), session health checks, non-interactive exit code `2` on expired consent |
-| **Trade Republic CSV connector** (`connectors/trade_republic.py`) | Ready | File-based read-only importer for 23-column Trade Republic CSV exports + depot position, cash, and annual tax DuckDB views |
-| **LLM-agnostic read-only docking** (`warehouse/mcp_server.py`, `scripts/query.py`) | Ready | Strict `read_only=True` + `enable_external_access=False`, zero-dependency local `stdio` MCP server, query CLI, and [LLM_GUIDE.md](LLM_GUIDE.md) |
-| **Optional tab exporter** (`scripts/export.py`) | Ready | Local CSV bundle or explicit opt-in Google Sheets push (`--summary-only` default, `--full` optional, only writes `data_*` tabs) |
-| **Setup wizards** (`scripts/ui.py`, `scripts/setup.py`) | Ready | Local CSRF-protected click-through Web UI (`127.0.0.1`) and interactive terminal wizard, OS-agnostic (Linux, macOS, WSL2) |
+| **Three-layer DuckDB warehouse** (`warehouse/`) | Ready | `raw` → `normalized` → `analytics` with completeness guards, smooth `iban_suffix` → `identification_hash` account migration, transaction historization (`PDNG` → `BOOK`), bank `exchange_rate` extraction, and 100% idempotent ingestion |
+| **Explicit multi-currency views** (`connectors/fx_rates.py`, `warehouse/schema.py`) | Ready | Core views stay strictly native per currency; separate `*_eur_approx` views prioritize `native` > `bank_rate` > opt-in local `ecb_reference_approx` and explicitly disclose `has_approximated_fx`, `approx_share_pct`, `unconverted_count`, and `fx_disclosure` |
+| **Cross-account matching** (`warehouse/matching.py`) | Ready | Non-destructive, idempotent `normalized.transaction_links` for `internal_transfer`, `paypal_funding`, `depot_funding` (checking ↔ brokerage cash), and `credit_card_settlement` (checking ↔ credit card repayments), preserving manual links |
+| **Modular local file connectors** (`connectors/`) | Ready | Trade Republic 23-column CSV, configurable generic CSV (with cutoff date), ISO 20022 CAMT.053 XML (XXE-protected, incl. balances & bank FX), manual assets/liabilities (`assets.json`), local security prices (`analytics.depot_valuation`), and local FX rates |
+| **Declarative rules & analytics views** (`warehouse/rules.py`, `warehouse/schema.py`) | Ready | Non-destructive `rules.json` + `annotations.json` → `normalized.transaction_annotations`, plus deterministic views `analytics.recurring_payments`, `analytics.merchant_summary`, `analytics.spending_by_category`, and `analytics.total_net_worth` |
+| **LLM-agnostic read-only docking & PII redaction** (`warehouse/mcp_server.py`, `warehouse/redact.py`, `scripts/query.py`) | Ready | Strict `read_only=True` + `enable_external_access=False`, zero-dependency local `stdio` MCP server with 8 tools, `finance://schema` resource, 6 curated MCP prompts, and optional `--redact` / `--redact-strict` privacy modes |
+| **Consent alerts & incremental sync** (`warehouse/notify.py`, `scripts/sync.py`) | Ready | Watermark-based `date_from` with overlap buffer, automatic rule application, and consent expiry/health alerts (`stdout`, local desktop, or opt-in HTTPS webhook/ntfy) |
+| **Multi-format read-only exporter** (`warehouse/export.py`, `scripts/export.py`) | Ready | Local CSV tabs, opt-in Google Sheets (`data_*` tabs only), **Beancount** (`.beancount`), **hledger** (`.journal`), and **Actual Budget / Firefly III** CSV — all with formula-injection protection and optional PII redaction |
+| **Packaging & setup wizards** (`pyproject.toml`, `warehouse/cli.py`, `Dockerfile`, `scripts/ui.py`, `scripts/setup.py`) | Ready | Unified `moneyvault` CLI (`pip install -e .` / `pipx`), non-root `Dockerfile`, local CSRF-protected Web UI (`127.0.0.1`), and interactive terminal wizard |
 
 ## Offline Test Suite
 
@@ -28,11 +30,12 @@ All tests use purely synthetic data (no keys, sessions, or network required):
 .venv/bin/python tests/llm_docking_offline.py
 .venv/bin/python tests/export_offline.py
 .venv/bin/python tests/setup_ui_offline.py
+.venv/bin/python tests/fx_and_connectors_offline.py
+.venv/bin/python tests/llm_ecosystem_offline.py
 ```
 
 ## Roadmap
 
-1. **Historical bank CSV connectors** — optional local CSV ingestion for closed sub-accounts and pre-API history without duplicating live API rows.
-2. **Additional brokerage & credit card connectors** — modular file-based parsers under `connectors/` (e.g. Portfolio Performance CSVs, standalone credit cards, optional local security price history for market-value net worth).
-3. **Cross-account depot cash matching** — link checking-account deposits/withdrawals to brokerage cash events via `normalized.transaction_links`.
-4. **Optional receipt / email connector** — match invoices and return confirmations to booked transactions while keeping all processing local and opt-in.
+1. **Additional brokerage presets** — ready-made parsers/mappings for Portfolio Performance, Scalable Capital, ING, and DKB depot exports under `connectors/`.
+2. **Optional receipt / email connector** — match invoices and return confirmations to booked transactions while keeping all processing local and opt-in.
+3. **More live EU bank reports** — community verification across additional PSD2 providers in Enable Banking's directory.

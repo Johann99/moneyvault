@@ -45,3 +45,5 @@ jobs:
           python tests/llm_docking_offline.py
           python tests/export_offline.py
           python tests/setup_ui_offline.py
+          python tests/fx_and_connectors_offline.py
+          python tests/llm_ecosystem_offline.py

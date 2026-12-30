@@ -8,6 +8,8 @@ from typing import Any, Dict, List, Optional
 
 import duckdb
 
+from warehouse.redact import VALID_REDACT_MODES, redact_payload
+
 ALLOWED_FIRST_TOKENS = {"SELECT", "WITH", "DESCRIBE", "SHOW", "EXPLAIN"}
 FORBIDDEN_TOKENS = {
     "INSERT",
@@ -38,6 +40,15 @@ ABSOLUTE_MAX_ROWS = 1000
 
 class QueryError(Exception):
     pass
+
+
+def _validate_redact_mode(redact_mode: Optional[str]) -> Optional[str]:
+    if redact_mode is None:
+        return None
+    cleaned = redact_mode.strip().lower()
+    if cleaned not in VALID_REDACT_MODES:
+        raise QueryError(f"Ungültiger Redaktionsmodus: {redact_mode!r} (erlaubt: standard, strict).")
+    return cleaned
 
 
 def open_readonly(db_path: str) -> duckdb.DuckDBPyConnection:
@@ -134,9 +145,13 @@ def _serialize_value(value: Any) -> Any:
 
 
 def run_readonly_sql(
-    con: duckdb.DuckDBPyConnection, sql: str, max_rows: int = DEFAULT_MAX_ROWS
+    con: duckdb.DuckDBPyConnection,
+    sql: str,
+    max_rows: int = DEFAULT_MAX_ROWS,
+    redact_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Executes a validated read-only SQL query with a hard row limit."""
+    mode = _validate_redact_mode(redact_mode)
     validated = validate_readonly_sql(sql)
     try:
         limit = max(1, min(int(max_rows), ABSOLUTE_MAX_ROWS))
@@ -156,12 +171,13 @@ def run_readonly_sql(
         {col: _serialize_value(val) for col, val in zip(columns, row)}
         for row in rows
     ]
-    return {
+    result: Dict[str, Any] = {
         "columns": columns,
         "rows": records,
         "row_count": len(records),
         "truncated": truncated,
     }
+    return redact_payload(result, mode=mode)
 
 
 def _schema_catalog(con: duckdb.DuckDBPyConnection) -> Dict[str, Dict[str, List[Dict[str, str]]]]:
@@ -184,8 +200,11 @@ def _schema_catalog(con: duckdb.DuckDBPyConnection) -> Dict[str, Dict[str, List[
     return catalog
 
 
-def warehouse_overview(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
+def warehouse_overview(
+    con: duckdb.DuckDBPyConnection, redact_mode: Optional[str] = None
+) -> Dict[str, Any]:
     """Liefert eine kompakte, selbstbeschreibende Übersicht über Datenbestand und Schema."""
+    mode = _validate_redact_mode(redact_mode)
     bank_rows = con.execute(
         """
         SELECT
@@ -247,21 +266,28 @@ def warehouse_overview(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
     ).fetchall()
     links = [{"link_type": r[0], "confidence": r[1], "pair_count": r[2]} for r in link_rows]
 
-    return {
+    result: Dict[str, Any] = {
         "bank_providers": bank_providers,
         "depot_providers": depot_providers,
         "transaction_links": links,
         "schema": _schema_catalog(con),
         "guidance": [
-            "For spending and income analysis, prefer analytics.booked_transactions with WHERE NOT is_internal_transfer AND NOT is_excluded_funding_leg.",
+            "For spending and income analysis, prefer analytics.booked_transactions with WHERE NOT is_internal_transfer AND NOT is_excluded_funding_leg AND NOT is_depot_funding AND NOT is_credit_card_settlement.",
             "Always use effective_date (not booking_date), as some providers like PayPal only supply transaction_date.",
-            "Use analytics.monthly_cashflow for cleaned monthly totals, analytics.latest_balances for balances, and analytics.depot_positions / analytics.depot_annual_tax_summary for brokerage depots.",
+            "Use analytics.monthly_cashflow for native per-currency totals, analytics.recurring_payments for subscriptions, analytics.spending_by_category for rule-tagged categories, and analytics.total_net_worth for combined bank/depot/manual net worth.",
+            "Consolidated EUR views (analytics.monthly_cashflow_eur_approx, analytics.net_worth_eur_approx) always report has_approximated_fx, approx_share_pct, and fx_disclosure; always communicate any ECB reference-rate approximation clearly to the user.",
             "Amounts are signed DECIMAL values (negative = outflow/expense, positive = inflow/income).",
         ],
     }
+    return redact_payload(result, mode=mode)
 
 
-def get_balances(con: duckdb.DuckDBPyConnection, provider: Optional[str] = None) -> Dict[str, Any]:
+def get_balances(
+    con: duckdb.DuckDBPyConnection,
+    provider: Optional[str] = None,
+    redact_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    mode = _validate_redact_mode(redact_mode)
     if provider:
         rows = con.execute(
             """
@@ -293,17 +319,21 @@ def get_balances(con: duckdb.DuckDBPyConnection, provider: Optional[str] = None)
         "reference_date",
         "run_date",
     ]
-    return {
+    result = {
         "rows": [{c: _serialize_value(v) for c, v in zip(cols, r)} for r in rows],
         "row_count": len(rows),
     }
+    return redact_payload(result, mode=mode)
 
 
 def get_monthly_cashflow(
     con: duckdb.DuckDBPyConnection,
     from_month: Optional[str] = None,
     to_month: Optional[str] = None,
+    include_eur_approx: bool = False,
+    redact_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
+    mode = _validate_redact_mode(redact_mode)
     clauses = []
     params: List[Any] = []
     if from_month:
@@ -333,18 +363,124 @@ def get_monthly_cashflow(
         "effective_expense",
         "effective_net",
     ]
-    return {
+    result: Dict[str, Any] = {
         "rows": [{c: _serialize_value(v) for c, v in zip(cols, r)} for r in rows],
         "row_count": len(rows),
     }
+    if include_eur_approx:
+        approx_sql = f"""
+            SELECT month, base_currency, effective_count, unconverted_count,
+                   effective_income_eur, effective_expense_eur, effective_net_eur,
+                   exact_net_eur, approximated_net_eur, has_approximated_fx,
+                   approx_share_pct, fx_disclosure
+            FROM analytics.monthly_cashflow_eur_approx
+            {where}
+            ORDER BY month
+        """
+        a_rows = con.execute(approx_sql, params).fetchall()
+        a_cols = [
+            "month",
+            "base_currency",
+            "effective_count",
+            "unconverted_count",
+            "effective_income_eur",
+            "effective_expense_eur",
+            "effective_net_eur",
+            "exact_net_eur",
+            "approximated_net_eur",
+            "has_approximated_fx",
+            "approx_share_pct",
+            "fx_disclosure",
+        ]
+        result["consolidated_eur_approx"] = [
+            {c: _serialize_value(v) for c, v in zip(a_cols, r)} for r in a_rows
+        ]
+    return redact_payload(result, mode=mode)
 
 
-def get_depot_summary(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
+def get_depot_summary(
+    con: duckdb.DuckDBPyConnection, redact_mode: Optional[str] = None
+) -> Dict[str, Any]:
+    mode = _validate_redact_mode(redact_mode)
     pos = run_readonly_sql(con, "SELECT * FROM analytics.depot_positions", max_rows=500)
+    val = run_readonly_sql(con, "SELECT * FROM analytics.depot_valuation", max_rows=500)
     cash = run_readonly_sql(con, "SELECT * FROM analytics.depot_cash_summary", max_rows=100)
     tax = run_readonly_sql(con, "SELECT * FROM analytics.depot_annual_tax_summary", max_rows=100)
-    return {
+    result = {
         "positions": pos["rows"],
+        "valuation": val["rows"],
         "cash_summary": cash["rows"],
         "annual_tax_summary": tax["rows"],
     }
+    return redact_payload(result, mode=mode)
+
+
+def get_recurring_payments(
+    con: duckdb.DuckDBPyConnection,
+    cadence: Optional[str] = None,
+    direction: Optional[str] = None,
+    redact_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    mode = _validate_redact_mode(redact_mode)
+    clauses = []
+    params: List[Any] = []
+    if cadence:
+        clauses.append("cadence = ?")
+        params.append(cadence.strip().lower())
+    if direction:
+        clauses.append("direction = ?")
+        params.append(direction.strip().upper())
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = f"SELECT * FROM analytics.recurring_payments {where}"
+    cursor = con.execute(sql, params)
+    cols = [c[0] for c in (cursor.description or [])]
+    rows = cursor.fetchall()
+    result = {
+        "rows": [{c: _serialize_value(v) for c, v in zip(cols, r)} for r in rows],
+        "row_count": len(rows),
+    }
+    return redact_payload(result, mode=mode)
+
+
+def get_spending_by_category(
+    con: duckdb.DuckDBPyConnection,
+    from_month: Optional[str] = None,
+    to_month: Optional[str] = None,
+    redact_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    mode = _validate_redact_mode(redact_mode)
+    clauses = []
+    params: List[Any] = []
+    if from_month:
+        clauses.append("month >= ?")
+        params.append(from_month)
+    if to_month:
+        clauses.append("month <= ?")
+        params.append(to_month)
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = f"SELECT * FROM analytics.spending_by_category {where}"
+    cursor = con.execute(sql, params)
+    cols = [c[0] for c in (cursor.description or [])]
+    rows = cursor.fetchall()
+    result = {
+        "rows": [{c: _serialize_value(v) for c, v in zip(cols, r)} for r in rows],
+        "row_count": len(rows),
+    }
+    return redact_payload(result, mode=mode)
+
+
+def get_total_net_worth(
+    con: duckdb.DuckDBPyConnection,
+    include_eur_approx: bool = False,
+    redact_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    mode = _validate_redact_mode(redact_mode)
+    native = run_readonly_sql(con, "SELECT * FROM analytics.total_net_worth", max_rows=500)
+    result: Dict[str, Any] = {
+        "by_currency_and_component": native["rows"],
+        "row_count": native["row_count"],
+    }
+    if include_eur_approx:
+        approx = run_readonly_sql(con, "SELECT * FROM analytics.net_worth_eur_approx", max_rows=10)
+        result["consolidated_eur_approx"] = approx["rows"][0] if approx["rows"] else None
+    return redact_payload(result, mode=mode)

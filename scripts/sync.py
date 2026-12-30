@@ -24,6 +24,8 @@ import bankimport as bi  # noqa: E402
 from warehouse.config import ConfigError, configured_banks, resolve_bank_config  # noqa: E402
 from warehouse.ingest import ingest_imports_dir, open_warehouse  # noqa: E402
 from warehouse.matching import run_matching  # noqa: E402
+from warehouse.notify import NotifyError, dispatch_alerts, evaluate_alerts  # noqa: E402
+from warehouse.rules import apply_rules  # noqa: E402
 from warehouse.sync import (  # noqa: E402
     DEFAULT_OVERLAP_DAYS,
     DEFAULT_START_DATE,
@@ -58,6 +60,9 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Print sync plan only (no API calls, no writes)")
     parser.add_argument("--skip-fetch", action="store_true", help="Skip API fetch; run local ingestion and matching only")
     parser.add_argument("--allow-reauth", action="store_true", help="Allow interactive browser login for expired sessions")
+    parser.add_argument("--check-alerts", action="store_true", help="Evaluate expiring/expired bank consent alerts after sync")
+    parser.add_argument("--notify", choices=["stdout", "desktop", "webhook", "ntfy"], default="stdout", help="Optional alert delivery channel when --check-alerts is set")
+    parser.add_argument("--webhook-url", help="HTTPS URL for --notify webhook or ntfy")
     args = parser.parse_args()
 
     if args.overlap_days < 0:
@@ -121,6 +126,11 @@ def main() -> int:
 
         ingest_stats = ingest_imports_dir(con, bi.BASE / "imports")
         match_stats = run_matching(con)
+        rules_file = bi.BASE / "rules.json"
+        annotations_file = bi.BASE / "annotations.json"
+        rules_stats = None
+        if rules_file.is_file() or annotations_file.is_file():
+            rules_stats = apply_rules(con, rules_path=rules_file, annotations_path=annotations_file)
         output = {
             "plans": plans,
             "fetch": fetch_results,
@@ -128,6 +138,13 @@ def main() -> int:
             "ingest": ingest_stats,
             "matching": match_stats,
         }
+        if rules_stats is not None:
+            output["rules"] = rules_stats
+        if args.check_alerts:
+            alert_report = evaluate_alerts(bi.BASE, banks, app_id=app_id)
+            dispatch = dispatch_alerts(alert_report, channel=args.notify, webhook_url=args.webhook_url)
+            output["alerts"] = alert_report
+            output["notify"] = dispatch
         print(json.dumps(output, ensure_ascii=False, indent=2))
         if any_failed:
             return 1

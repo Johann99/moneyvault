@@ -1,6 +1,6 @@
 """DuckDB-Schema für Rohdaten, normalisierte Daten und analytische Modelle."""
 
-SCHEMA_STATEMENTS = [
+TABLE_STATEMENTS = [
     # --- Schicht 1: Rohdaten (unveränderte Originalantworten mit Herkunft) ---
     "CREATE SCHEMA IF NOT EXISTS raw",
     """
@@ -131,6 +131,11 @@ SCHEMA_STATEMENTS = [
         direction VARCHAR NOT NULL,
         signed_amount DECIMAL(18, 2) NOT NULL,
         currency VARCHAR NOT NULL,
+        original_amount DECIMAL(18, 2),
+        original_currency VARCHAR,
+        fx_rate DECIMAL(18, 6),
+        fx_unit_currency VARCHAR,
+        fx_rate_type VARCHAR,
         bank_transaction_code VARCHAR,
         counterparty_name VARCHAR,
         counterparty_iban VARCHAR,
@@ -153,6 +158,11 @@ SCHEMA_STATEMENTS = [
         direction VARCHAR NOT NULL,
         signed_amount DECIMAL(18, 2) NOT NULL,
         currency VARCHAR NOT NULL,
+        original_amount DECIMAL(18, 2),
+        original_currency VARCHAR,
+        fx_rate DECIMAL(18, 6),
+        fx_unit_currency VARCHAR,
+        fx_rate_type VARCHAR,
         bank_transaction_code VARCHAR,
         counterparty_name VARCHAR,
         counterparty_iban VARCHAR,
@@ -230,7 +240,73 @@ SCHEMA_STATEMENTS = [
         PRIMARY KEY (sec_tx_key, version_num)
     )
     """,
-    # --- Schicht 3: Analytische Modelle ---
+    """
+    CREATE TABLE IF NOT EXISTS normalized.fx_rates (
+        rate_date DATE NOT NULL,
+        base_currency VARCHAR NOT NULL,
+        quote_currency VARCHAR NOT NULL,
+        rate DECIMAL(18, 6) NOT NULL,
+        source VARCHAR NOT NULL,
+        ingested_at TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY (rate_date, base_currency, quote_currency, source)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS normalized.manual_assets (
+        asset_key VARCHAR PRIMARY KEY,
+        name VARCHAR NOT NULL,
+        asset_class VARCHAR NOT NULL,
+        is_liability BOOLEAN NOT NULL,
+        as_of_date DATE NOT NULL,
+        currency VARCHAR NOT NULL,
+        amount DECIMAL(18, 2) NOT NULL,
+        note VARCHAR,
+        source_file VARCHAR NOT NULL,
+        ingested_at TIMESTAMPTZ NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS normalized.security_prices (
+        symbol VARCHAR NOT NULL,
+        price_date DATE NOT NULL,
+        price DECIMAL(18, 6) NOT NULL,
+        currency VARCHAR NOT NULL,
+        source VARCHAR NOT NULL,
+        ingested_at TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY (symbol, price_date, currency, source)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS normalized.transaction_annotations (
+        tx_key VARCHAR PRIMARY KEY,
+        category VARCHAR,
+        tags_json VARCHAR,
+        note VARCHAR,
+        is_tax_relevant BOOLEAN NOT NULL DEFAULT FALSE,
+        matched_rule VARCHAR,
+        source VARCHAR NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL
+    )
+    """,
+]
+
+# Rückwärtskompatible Spalten-Migrationen für bestehende lokale DuckDB-Dateien
+MIGRATION_STATEMENTS = [
+    "ALTER TABLE normalized.accounts ADD COLUMN IF NOT EXISTS watermark_run_date DATE",
+    "ALTER TABLE normalized.transactions ADD COLUMN IF NOT EXISTS original_amount DECIMAL(18, 2)",
+    "ALTER TABLE normalized.transactions ADD COLUMN IF NOT EXISTS original_currency VARCHAR",
+    "ALTER TABLE normalized.transactions ADD COLUMN IF NOT EXISTS fx_rate DECIMAL(18, 6)",
+    "ALTER TABLE normalized.transactions ADD COLUMN IF NOT EXISTS fx_unit_currency VARCHAR",
+    "ALTER TABLE normalized.transactions ADD COLUMN IF NOT EXISTS fx_rate_type VARCHAR",
+    "ALTER TABLE normalized.transaction_history ADD COLUMN IF NOT EXISTS original_amount DECIMAL(18, 2)",
+    "ALTER TABLE normalized.transaction_history ADD COLUMN IF NOT EXISTS original_currency VARCHAR",
+    "ALTER TABLE normalized.transaction_history ADD COLUMN IF NOT EXISTS fx_rate DECIMAL(18, 6)",
+    "ALTER TABLE normalized.transaction_history ADD COLUMN IF NOT EXISTS fx_unit_currency VARCHAR",
+    "ALTER TABLE normalized.transaction_history ADD COLUMN IF NOT EXISTS fx_rate_type VARCHAR",
+]
+
+# --- Schicht 3: Analytische Modelle ---
+VIEW_STATEMENTS = [
     "CREATE SCHEMA IF NOT EXISTS analytics",
     """
     CREATE OR REPLACE VIEW analytics.latest_balances AS
@@ -274,8 +350,25 @@ SCHEMA_STATEMENTS = [
             WHERE l.tx_key = t.tx_key
               AND l.link_type = 'paypal_funding'
               AND l.role = 'funding_leg'
-        ) AS is_excluded_funding_leg
+        ) AS is_excluded_funding_leg,
+        EXISTS (
+            SELECT 1
+            FROM normalized.transaction_links l
+            WHERE l.tx_key = t.tx_key
+              AND l.link_type = 'depot_funding'
+        ) AS is_depot_funding,
+        EXISTS (
+            SELECT 1
+            FROM normalized.transaction_links l
+            WHERE l.tx_key = t.tx_key
+              AND l.link_type = 'credit_card_settlement'
+        ) AS is_credit_card_settlement,
+        ann.category,
+        ann.tags_json,
+        ann.note AS annotation_note,
+        COALESCE(ann.is_tax_relevant, FALSE) AS is_tax_relevant
     FROM normalized.transactions t
+    LEFT JOIN normalized.transaction_annotations ann ON ann.tx_key = t.tx_key
     WHERE t.status = 'BOOK'
     """,
     """
@@ -284,21 +377,37 @@ SCHEMA_STATEMENTS = [
         strftime(effective_date, '%Y-%m') AS month,
         currency,
         COUNT(*) AS booked_count,
-        COUNT(*) FILTER (WHERE NOT is_internal_transfer AND NOT is_excluded_funding_leg) AS effective_count,
+        COUNT(*) FILTER (
+            WHERE NOT is_internal_transfer
+              AND NOT is_excluded_funding_leg
+              AND NOT is_depot_funding
+              AND NOT is_credit_card_settlement
+        ) AS effective_count,
         COALESCE(SUM(CASE WHEN signed_amount > 0 THEN signed_amount ELSE 0 END), 0) AS gross_inflow,
         COALESCE(SUM(CASE WHEN signed_amount < 0 THEN -signed_amount ELSE 0 END), 0) AS gross_outflow,
         COALESCE(
-            SUM(CASE WHEN NOT is_internal_transfer AND NOT is_excluded_funding_leg AND signed_amount > 0
+            SUM(CASE WHEN NOT is_internal_transfer
+                      AND NOT is_excluded_funding_leg
+                      AND NOT is_depot_funding
+                      AND NOT is_credit_card_settlement
+                      AND signed_amount > 0
                      THEN signed_amount ELSE 0 END),
             0
         ) AS effective_income,
         COALESCE(
-            SUM(CASE WHEN NOT is_internal_transfer AND NOT is_excluded_funding_leg AND signed_amount < 0
+            SUM(CASE WHEN NOT is_internal_transfer
+                      AND NOT is_excluded_funding_leg
+                      AND NOT is_depot_funding
+                      AND NOT is_credit_card_settlement
+                      AND signed_amount < 0
                      THEN -signed_amount ELSE 0 END),
             0
         ) AS effective_expense,
         COALESCE(
-            SUM(CASE WHEN NOT is_internal_transfer AND NOT is_excluded_funding_leg
+            SUM(CASE WHEN NOT is_internal_transfer
+                      AND NOT is_excluded_funding_leg
+                      AND NOT is_depot_funding
+                      AND NOT is_credit_card_settlement
                      THEN signed_amount ELSE 0 END),
             0
         ) AS effective_net
@@ -433,14 +542,512 @@ SCHEMA_STATEMENTS = [
     GROUP BY 1, 2, 3
     ORDER BY 1, 2, 3
     """,
+    # --- Optionale Depot-Marktbewertung auf Basis lokaler Kursdaten ---
+    """
+    CREATE OR REPLACE VIEW analytics.depot_valuation AS
+    WITH latest_prices AS (
+        SELECT
+            symbol,
+            price_date,
+            price,
+            currency,
+            source,
+            ROW_NUMBER() OVER (
+                PARTITION BY symbol
+                ORDER BY price_date DESC, CASE WHEN source = 'manual' THEN 0 ELSE 1 END ASC
+            ) AS rn
+        FROM normalized.security_prices
+    )
+    SELECT
+        p.account_key,
+        p.provider,
+        p.symbol,
+        p.security_name,
+        p.asset_class,
+        p.total_shares,
+        p.is_open,
+        CAST(p.total_bought_amount - p.total_sold_amount AS DECIMAL(18, 2)) AS net_invested_amount,
+        lp.price AS latest_price,
+        lp.price_date,
+        lp.currency AS price_currency,
+        lp.source AS price_source,
+        (lp.price IS NOT NULL) AS has_market_price,
+        CASE
+            WHEN lp.price IS NOT NULL
+            THEN CAST(ROUND(p.total_shares * lp.price, 2) AS DECIMAL(18, 2))
+            ELSE NULL
+        END AS market_value,
+        CASE
+            WHEN lp.price IS NOT NULL
+            THEN CAST(ROUND(p.total_shares * lp.price - (p.total_bought_amount - p.total_sold_amount), 2) AS DECIMAL(18, 2))
+            ELSE NULL
+        END AS unrealized_pnl
+    FROM analytics.depot_positions p
+    LEFT JOIN latest_prices lp ON lp.symbol = p.symbol AND lp.rn = 1
+    WHERE p.is_open = TRUE
+    ORDER BY p.account_key, p.symbol
+    """,
+    # --- Gesamt-Nettovermögen strikt nativ pro Währung (Bank + Depot + Manuelle Assets/Verbindlichkeiten) ---
+    """
+    CREATE OR REPLACE VIEW analytics.total_net_worth AS
+    WITH bank_latest AS (
+        SELECT
+            account_key,
+            provider,
+            currency,
+            amount,
+            ROW_NUMBER() OVER (
+                PARTITION BY account_key, currency
+                ORDER BY
+                    CASE balance_type
+                        WHEN 'CLBD' THEN 1
+                        WHEN 'ITBD' THEN 2
+                        WHEN 'XPCD' THEN 3
+                        ELSE 4
+                    END ASC
+            ) AS rn
+        FROM analytics.latest_balances
+    ),
+    components AS (
+        SELECT
+            'bank' AS component,
+            provider AS source_name,
+            currency,
+            amount
+        FROM bank_latest
+        WHERE rn = 1
+        UNION ALL
+        SELECT
+            'depot_cash' AS component,
+            provider AS source_name,
+            currency,
+            derived_cash_balance AS amount
+        FROM analytics.depot_cash_summary
+        UNION ALL
+        SELECT
+            'depot_securities' AS component,
+            provider AS source_name,
+            price_currency AS currency,
+            market_value AS amount
+        FROM analytics.depot_valuation
+        WHERE has_market_price = TRUE AND price_currency IS NOT NULL
+        UNION ALL
+        SELECT
+            CASE WHEN is_liability THEN 'manual_liability' ELSE 'manual_asset' END AS component,
+            name AS source_name,
+            currency,
+            amount
+        FROM normalized.manual_assets
+    )
+    SELECT
+        currency,
+        component,
+        COUNT(*) AS item_count,
+        CAST(COALESCE(SUM(amount), 0) AS DECIMAL(18, 2)) AS total_amount
+    FROM components
+    WHERE currency IS NOT NULL
+    GROUP BY 1, 2
+    ORDER BY 1, 2
+    """,
+    # --- Deterministische Analyse-Views für LLMs ---
+    """
+    CREATE OR REPLACE VIEW analytics.recurring_payments AS
+    WITH base AS (
+        SELECT
+            LOWER(TRIM(COALESCE(NULLIF(TRIM(counterparty_name), ''), NULLIF(TRIM(remittance_text), '')))) AS merchant_key,
+            COALESCE(NULLIF(TRIM(counterparty_name), ''), NULLIF(TRIM(remittance_text), '')) AS display_name,
+            currency,
+            direction,
+            signed_amount,
+            effective_date,
+            category
+        FROM analytics.booked_transactions
+        WHERE effective_date IS NOT NULL
+          AND NOT is_internal_transfer
+          AND NOT is_excluded_funding_leg
+          AND NOT is_depot_funding
+          AND NOT is_credit_card_settlement
+          AND COALESCE(NULLIF(TRIM(counterparty_name), ''), NULLIF(TRIM(remittance_text), '')) IS NOT NULL
+    ),
+    grouped AS (
+        SELECT
+            merchant_key,
+            MAX(display_name) AS merchant_name,
+            currency,
+            direction,
+            MAX(category) AS category,
+            COUNT(*) AS occurrence_count,
+            MIN(effective_date) AS first_date,
+            MAX(effective_date) AS last_date,
+            DATEDIFF('day', MIN(effective_date), MAX(effective_date)) AS span_days,
+            ROUND(DATEDIFF('day', MIN(effective_date), MAX(effective_date)) * 1.0 / (COUNT(*) - 1), 1) AS avg_interval_days,
+            CAST(ROUND(AVG(signed_amount), 2) AS DECIMAL(18, 2)) AS avg_amount,
+            CAST(MIN(ABS(signed_amount)) AS DECIMAL(18, 2)) AS min_abs_amount,
+            CAST(MAX(ABS(signed_amount)) AS DECIMAL(18, 2)) AS max_abs_amount,
+            CASE
+                WHEN AVG(ABS(signed_amount)) > 0
+                THEN ROUND((MAX(ABS(signed_amount)) - MIN(ABS(signed_amount))) * 100.0 / AVG(ABS(signed_amount)), 1)
+                ELSE 0.0
+            END AS amount_spread_pct
+        FROM base
+        GROUP BY 1, 3, 4
+        HAVING COUNT(*) >= 2
+           AND DATEDIFF('day', MIN(effective_date), MAX(effective_date)) >= 5
+    ),
+    classified AS (
+        SELECT
+            *,
+            CASE
+                WHEN avg_interval_days BETWEEN 5 AND 9 THEN 'weekly'
+                WHEN avg_interval_days BETWEEN 12 AND 16 THEN 'biweekly'
+                WHEN avg_interval_days BETWEEN 25 AND 35 THEN 'monthly'
+                WHEN avg_interval_days BETWEEN 55 AND 67 THEN 'bimonthly'
+                WHEN avg_interval_days BETWEEN 80 AND 100 THEN 'quarterly'
+                WHEN avg_interval_days BETWEEN 170 AND 195 THEN 'semiannual'
+                WHEN avg_interval_days BETWEEN 350 AND 380 THEN 'yearly'
+                ELSE 'irregular'
+            END AS cadence
+        FROM grouped
+    )
+    SELECT
+        merchant_name,
+        currency,
+        direction,
+        category,
+        cadence,
+        occurrence_count,
+        avg_interval_days,
+        avg_amount,
+        min_abs_amount,
+        max_abs_amount,
+        amount_spread_pct,
+        CAST(
+            ROUND(
+                CASE cadence
+                    WHEN 'weekly' THEN avg_amount * 52
+                    WHEN 'biweekly' THEN avg_amount * 26
+                    WHEN 'monthly' THEN avg_amount * 12
+                    WHEN 'bimonthly' THEN avg_amount * 6
+                    WHEN 'quarterly' THEN avg_amount * 4
+                    WHEN 'semiannual' THEN avg_amount * 2
+                    WHEN 'yearly' THEN avg_amount
+                    ELSE avg_amount * (365.25 / NULLIF(avg_interval_days, 0))
+                END,
+                2
+            ) AS DECIMAL(18, 2)
+        ) AS estimated_annual_amount,
+        first_date,
+        last_date
+    FROM classified
+    WHERE cadence <> 'irregular' OR occurrence_count >= 3
+    ORDER BY ABS(estimated_annual_amount) DESC, merchant_name
+    """,
+    """
+    CREATE OR REPLACE VIEW analytics.merchant_summary AS
+    SELECT
+        COALESCE(NULLIF(TRIM(counterparty_name), ''), '(Unknown)') AS merchant_name,
+        currency,
+        MAX(category) AS category,
+        COUNT(*) AS tx_count,
+        CAST(COALESCE(SUM(CASE WHEN signed_amount < 0 THEN -signed_amount ELSE 0 END), 0) AS DECIMAL(18, 2)) AS total_spent,
+        CAST(COALESCE(SUM(CASE WHEN signed_amount > 0 THEN signed_amount ELSE 0 END), 0) AS DECIMAL(18, 2)) AS total_received,
+        CAST(COALESCE(SUM(signed_amount), 0) AS DECIMAL(18, 2)) AS net_amount,
+        CAST(ROUND(AVG(signed_amount), 2) AS DECIMAL(18, 2)) AS avg_amount,
+        MIN(effective_date) AS first_date,
+        MAX(effective_date) AS last_date
+    FROM analytics.booked_transactions
+    WHERE effective_date IS NOT NULL
+      AND NOT is_internal_transfer
+      AND NOT is_excluded_funding_leg
+      AND NOT is_depot_funding
+      AND NOT is_credit_card_settlement
+    GROUP BY 1, 2
+    ORDER BY total_spent DESC, merchant_name
+    """,
+    """
+    CREATE OR REPLACE VIEW analytics.spending_by_category AS
+    SELECT
+        strftime(effective_date, '%Y-%m') AS month,
+        COALESCE(NULLIF(TRIM(category), ''), 'Uncategorized') AS category,
+        currency,
+        COUNT(*) AS tx_count,
+        CAST(COALESCE(SUM(CASE WHEN signed_amount < 0 THEN -signed_amount ELSE 0 END), 0) AS DECIMAL(18, 2)) AS expense,
+        CAST(COALESCE(SUM(CASE WHEN signed_amount > 0 THEN signed_amount ELSE 0 END), 0) AS DECIMAL(18, 2)) AS income,
+        CAST(COALESCE(SUM(signed_amount), 0) AS DECIMAL(18, 2)) AS net_amount,
+        COUNT(*) FILTER (WHERE is_tax_relevant) AS tax_relevant_count
+    FROM analytics.booked_transactions
+    WHERE effective_date IS NOT NULL
+      AND NOT is_internal_transfer
+      AND NOT is_excluded_funding_leg
+      AND NOT is_depot_funding
+      AND NOT is_credit_card_settlement
+    GROUP BY 1, 2, 3
+    ORDER BY 1 DESC, expense DESC, category
+    """,
+    # --- Explizite Multi-Currency-Konsolidierungs-Views (EUR) mit Approximations-Deklaration ---
+    """
+    CREATE OR REPLACE VIEW analytics.transactions_eur_approx AS
+    WITH eur_rates AS (
+        SELECT
+            quote_currency AS foreign_currency,
+            rate_date,
+            (1.0 / rate) AS to_eur_factor,
+            source,
+            CASE WHEN source = 'manual' THEN 0 ELSE 1 END AS source_rank
+        FROM normalized.fx_rates
+        WHERE base_currency = 'EUR' AND rate > 0
+        UNION ALL
+        SELECT
+            base_currency AS foreign_currency,
+            rate_date,
+            CAST(rate AS DOUBLE) AS to_eur_factor,
+            source,
+            CASE WHEN source = 'manual' THEN 0 ELSE 1 END AS source_rank
+        FROM normalized.fx_rates
+        WHERE quote_currency = 'EUR' AND rate > 0
+    ),
+    tx_base AS (
+        SELECT *
+        FROM analytics.booked_transactions
+        WHERE effective_date IS NOT NULL
+    ),
+    matched_rates AS (
+        SELECT
+            t.tx_key,
+            r.to_eur_factor,
+            r.rate_date,
+            r.source,
+            ROW_NUMBER() OVER (
+                PARTITION BY t.tx_key
+                ORDER BY
+                    CASE WHEN r.rate_date <= t.effective_date THEN 0 ELSE 1 END ASC,
+                    CASE WHEN r.rate_date <= t.effective_date THEN -DATEDIFF('day', DATE '1970-01-01', r.rate_date)
+                         ELSE DATEDIFF('day', DATE '1970-01-01', r.rate_date) END ASC,
+                    r.source_rank ASC
+            ) AS rn
+        FROM tx_base t
+        JOIN eur_rates r ON r.foreign_currency = t.currency
+        WHERE t.currency <> 'EUR'
+    )
+    SELECT
+        t.tx_key,
+        t.account_key,
+        t.provider,
+        t.entry_reference,
+        t.counterparty_name,
+        t.effective_date,
+        t.signed_amount,
+        t.currency,
+        t.original_amount,
+        t.original_currency,
+        t.fx_rate AS bank_fx_rate,
+        t.is_internal_transfer,
+        t.is_excluded_funding_leg,
+        t.is_depot_funding,
+        t.is_credit_card_settlement,
+        t.category,
+        'EUR' AS base_currency,
+        CASE
+            WHEN t.currency = 'EUR' THEN t.signed_amount
+            WHEN t.original_currency = 'EUR' AND t.original_amount IS NOT NULL THEN t.original_amount
+            WHEN t.fx_rate IS NOT NULL AND t.fx_rate > 0 AND t.fx_unit_currency = 'EUR'
+                THEN CAST(ROUND(t.signed_amount / t.fx_rate, 2) AS DECIMAL(18, 2))
+            WHEN mr.to_eur_factor IS NOT NULL
+                THEN CAST(ROUND(t.signed_amount * mr.to_eur_factor, 2) AS DECIMAL(18, 2))
+            ELSE NULL
+        END AS eur_amount,
+        CASE
+            WHEN t.currency = 'EUR' THEN 'native'
+            WHEN t.original_currency = 'EUR' AND t.original_amount IS NOT NULL THEN 'bank_rate'
+            WHEN t.fx_rate IS NOT NULL AND t.fx_rate > 0 AND t.fx_unit_currency = 'EUR' THEN 'bank_rate'
+            WHEN mr.to_eur_factor IS NOT NULL THEN mr.source
+            ELSE 'unconverted_missing_rate'
+        END AS fx_source,
+        CASE
+            WHEN t.currency = 'EUR' THEN FALSE
+            WHEN t.original_currency = 'EUR' AND t.original_amount IS NOT NULL THEN FALSE
+            WHEN t.fx_rate IS NOT NULL AND t.fx_rate > 0 AND t.fx_unit_currency = 'EUR' THEN FALSE
+            WHEN mr.to_eur_factor IS NOT NULL AND mr.source = 'manual' THEN FALSE
+            ELSE TRUE
+        END AS is_approximated_fx,
+        mr.rate_date AS reference_rate_date
+    FROM tx_base t
+    LEFT JOIN matched_rates mr ON mr.tx_key = t.tx_key AND mr.rn = 1
+    """,
+    """
+    CREATE OR REPLACE VIEW analytics.monthly_cashflow_eur_approx AS
+    WITH effective AS (
+        SELECT *
+        FROM analytics.transactions_eur_approx
+        WHERE NOT is_internal_transfer
+          AND NOT is_excluded_funding_leg
+          AND NOT is_depot_funding
+          AND NOT is_credit_card_settlement
+    ),
+    agg AS (
+        SELECT
+            strftime(effective_date, '%Y-%m') AS month,
+            'EUR' AS base_currency,
+            COUNT(*) AS effective_count,
+            COUNT(*) FILTER (WHERE fx_source = 'unconverted_missing_rate') AS unconverted_count,
+            CAST(COALESCE(SUM(CASE WHEN eur_amount > 0 THEN eur_amount ELSE 0 END), 0) AS DECIMAL(18, 2)) AS effective_income_eur,
+            CAST(COALESCE(SUM(CASE WHEN eur_amount < 0 THEN -eur_amount ELSE 0 END), 0) AS DECIMAL(18, 2)) AS effective_expense_eur,
+            CAST(COALESCE(SUM(COALESCE(eur_amount, 0)), 0) AS DECIMAL(18, 2)) AS effective_net_eur,
+            CAST(COALESCE(SUM(CASE WHEN NOT is_approximated_fx THEN COALESCE(eur_amount, 0) ELSE 0 END), 0) AS DECIMAL(18, 2)) AS exact_net_eur,
+            CAST(COALESCE(SUM(CASE WHEN is_approximated_fx AND eur_amount IS NOT NULL THEN eur_amount ELSE 0 END), 0) AS DECIMAL(18, 2)) AS approximated_net_eur,
+            COALESCE(SUM(CASE WHEN NOT is_approximated_fx THEN ABS(COALESCE(eur_amount, 0)) ELSE 0 END), 0) AS exact_abs_vol,
+            COALESCE(SUM(CASE WHEN is_approximated_fx AND eur_amount IS NOT NULL THEN ABS(eur_amount) ELSE 0 END), 0) AS approx_abs_vol,
+            BOOL_OR(is_approximated_fx) AS has_approximated_fx
+        FROM effective
+        GROUP BY 1, 2
+    )
+    SELECT
+        month,
+        base_currency,
+        effective_count,
+        unconverted_count,
+        effective_income_eur,
+        effective_expense_eur,
+        effective_net_eur,
+        exact_net_eur,
+        approximated_net_eur,
+        has_approximated_fx,
+        CAST(
+            CASE
+                WHEN (exact_abs_vol + approx_abs_vol) > 0
+                THEN ROUND(approx_abs_vol * 100.0 / (exact_abs_vol + approx_abs_vol), 2)
+                ELSE 0.00
+            END AS DECIMAL(6, 2)
+        ) AS approx_share_pct,
+        CASE
+            WHEN unconverted_count > 0
+                THEN 'INCOMPLETE: ' || CAST(unconverted_count AS VARCHAR) || ' foreign-currency transactions lack FX rates'
+            WHEN has_approximated_fx
+                THEN 'APPROXIMATED: ' || CAST(
+                    ROUND(approx_abs_vol * 100.0 / NULLIF(exact_abs_vol + approx_abs_vol, 0), 1) AS VARCHAR
+                ) || '% of volume converted via reference FX rates (may differ from bank rates)'
+            ELSE 'EXACT: native/bank rates only'
+        END AS fx_disclosure
+    FROM agg
+    ORDER BY month
+    """,
+    """
+    CREATE OR REPLACE VIEW analytics.net_worth_eur_approx AS
+    WITH eur_rates AS (
+        SELECT
+            quote_currency AS foreign_currency,
+            rate_date,
+            (1.0 / rate) AS to_eur_factor,
+            source,
+            ROW_NUMBER() OVER (
+                PARTITION BY quote_currency
+                ORDER BY rate_date DESC, CASE WHEN source = 'manual' THEN 0 ELSE 1 END ASC
+            ) AS rn
+        FROM normalized.fx_rates
+        WHERE base_currency = 'EUR' AND rate > 0
+        UNION ALL
+        SELECT
+            base_currency AS foreign_currency,
+            rate_date,
+            CAST(rate AS DOUBLE) AS to_eur_factor,
+            source,
+            ROW_NUMBER() OVER (
+                PARTITION BY base_currency
+                ORDER BY rate_date DESC, CASE WHEN source = 'manual' THEN 0 ELSE 1 END ASC
+            ) AS rn
+        FROM normalized.fx_rates
+        WHERE quote_currency = 'EUR' AND rate > 0
+    ),
+    best_rates AS (
+        SELECT
+            foreign_currency,
+            to_eur_factor,
+            rate_date,
+            source,
+            ROW_NUMBER() OVER (
+                PARTITION BY foreign_currency
+                ORDER BY rate_date DESC, CASE WHEN source = 'manual' THEN 0 ELSE 1 END ASC
+            ) AS rn
+        FROM eur_rates
+        WHERE rn = 1
+    ),
+    converted AS (
+        SELECT
+            nw.component,
+            nw.currency,
+            nw.item_count,
+            nw.total_amount,
+            CASE
+                WHEN nw.currency = 'EUR' THEN nw.total_amount
+                WHEN br.to_eur_factor IS NOT NULL
+                    THEN CAST(ROUND(nw.total_amount * br.to_eur_factor, 2) AS DECIMAL(18, 2))
+                ELSE NULL
+            END AS eur_amount,
+            CASE
+                WHEN nw.currency = 'EUR' THEN 'native'
+                WHEN br.to_eur_factor IS NOT NULL THEN br.source
+                ELSE 'unconverted_missing_rate'
+            END AS fx_source,
+            CASE
+                WHEN nw.currency = 'EUR' THEN FALSE
+                WHEN br.to_eur_factor IS NOT NULL AND br.source = 'manual' THEN FALSE
+                ELSE TRUE
+            END AS is_approximated_fx,
+            br.rate_date AS reference_rate_date
+        FROM analytics.total_net_worth nw
+        LEFT JOIN best_rates br ON br.foreign_currency = nw.currency AND br.rn = 1
+    ),
+    agg AS (
+        SELECT
+            'EUR' AS base_currency,
+            COALESCE(SUM(item_count), 0) AS total_items,
+            COALESCE(SUM(CASE WHEN fx_source = 'unconverted_missing_rate' THEN item_count ELSE 0 END), 0) AS unconverted_items,
+            CAST(COALESCE(SUM(COALESCE(eur_amount, 0)), 0) AS DECIMAL(18, 2)) AS total_net_worth_eur,
+            CAST(COALESCE(SUM(CASE WHEN NOT is_approximated_fx THEN COALESCE(eur_amount, 0) ELSE 0 END), 0) AS DECIMAL(18, 2)) AS exact_amount_eur,
+            CAST(COALESCE(SUM(CASE WHEN is_approximated_fx AND eur_amount IS NOT NULL THEN eur_amount ELSE 0 END), 0) AS DECIMAL(18, 2)) AS approximated_amount_eur,
+            COALESCE(SUM(CASE WHEN NOT is_approximated_fx THEN ABS(COALESCE(eur_amount, 0)) ELSE 0 END), 0) AS exact_abs,
+            COALESCE(SUM(CASE WHEN is_approximated_fx AND eur_amount IS NOT NULL THEN ABS(eur_amount) ELSE 0 END), 0) AS approx_abs,
+            COALESCE(BOOL_OR(is_approximated_fx), FALSE) AS has_approximated_fx,
+            MAX(reference_rate_date) AS latest_fx_rate_date
+        FROM converted
+    )
+    SELECT
+        base_currency,
+        total_items,
+        unconverted_items,
+        total_net_worth_eur,
+        exact_amount_eur,
+        approximated_amount_eur,
+        has_approximated_fx,
+        CAST(
+            CASE
+                WHEN (exact_abs + approx_abs) > 0
+                THEN ROUND(approx_abs * 100.0 / (exact_abs + approx_abs), 2)
+                ELSE 0.00
+            END AS DECIMAL(6, 2)
+        ) AS approx_share_pct,
+        latest_fx_rate_date,
+        CASE
+            WHEN unconverted_items > 0
+                THEN 'INCOMPLETE: ' || CAST(unconverted_items AS VARCHAR) || ' foreign-currency items lack FX rates'
+            WHEN has_approximated_fx
+                THEN 'APPROXIMATED: ' || CAST(
+                    ROUND(approx_abs * 100.0 / NULLIF(exact_abs + approx_abs, 0), 1) AS VARCHAR
+                ) || '% converted via reference FX rates (may differ from bank rates)'
+            ELSE 'EXACT: native/bank rates only'
+        END AS fx_disclosure
+    FROM agg
+    """,
 ]
+
+SCHEMA_STATEMENTS = TABLE_STATEMENTS + MIGRATION_STATEMENTS + VIEW_STATEMENTS
 
 
 def init_schema(con):
     """Initialisiert alle drei Warehouse-Schichten idempotent inkl. Schema-Migration."""
-    for stmt in SCHEMA_STATEMENTS:
+    for stmt in TABLE_STATEMENTS:
         con.execute(stmt)
-    # Rückwärtskompatible Spalten-Migration für bestehende lokale DuckDB-Dateien
-    con.execute(
-        "ALTER TABLE normalized.accounts ADD COLUMN IF NOT EXISTS watermark_run_date DATE"
-    )
+    for stmt in MIGRATION_STATEMENTS:
+        con.execute(stmt)
+    for stmt in VIEW_STATEMENTS:
+        con.execute(stmt)
