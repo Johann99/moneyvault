@@ -1,5 +1,6 @@
 """Read-only Exporter (CSV-Tabs, Google Sheets, Beancount, hledger, Actual/Firefly-CSV)."""
 
+from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -7,12 +8,15 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import duckdb
 
 from warehouse.query import QueryError, open_readonly, run_readonly_sql, warehouse_overview
 from warehouse.redact import VALID_REDACT_MODES, redact_value
+
+DEFAULT_GSHEETS_TIMEOUT = 30
 
 SUMMARY_TABS = (
     "data_overview",
@@ -502,7 +506,50 @@ def export_to_csv_dir(
     return written
 
 
-def _default_gspread_opener(credentials_path: Path, spreadsheet_id: str):
+@contextmanager
+def _ipv4_only_context():
+    """Temporarily forces IPv4 (AF_INET) for Google Sheets HTTP calls on flaky IPv6 hosts."""
+    orig_getaddrinfo = socket.getaddrinfo
+    urllib3_conn = None
+    orig_allowed_gai = None
+    try:
+        import urllib3.util.connection as urllib3_conn  # type: ignore
+
+        orig_allowed_gai = getattr(urllib3_conn, "allowed_gai_family", None)
+        if orig_allowed_gai is not None:
+            urllib3_conn.allowed_gai_family = lambda: socket.AF_INET
+    except ImportError:
+        urllib3_conn = None
+
+    def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        effective_family = socket.AF_INET if family in (0, socket.AF_UNSPEC) else family
+        return orig_getaddrinfo(host, port, effective_family, type, proto, flags)
+
+    socket.getaddrinfo = _ipv4_getaddrinfo
+    try:
+        yield
+    finally:
+        socket.getaddrinfo = orig_getaddrinfo
+        if urllib3_conn is not None and orig_allowed_gai is not None:
+            urllib3_conn.allowed_gai_family = orig_allowed_gai
+
+
+def _validate_timeout(timeout: int) -> int:
+    try:
+        value = int(timeout)
+    except (TypeError, ValueError) as exc:
+        raise ExportError("Timeout must be a positive integer (seconds).") from exc
+    if value <= 0:
+        raise ExportError("Timeout must be a positive integer (seconds).")
+    return value
+
+
+def _default_gspread_opener(
+    credentials_path: Path,
+    spreadsheet_id: str,
+    timeout: int = DEFAULT_GSHEETS_TIMEOUT,
+):
+    valid_timeout = _validate_timeout(timeout)
     if not credentials_path.is_file() or credentials_path.is_symlink():
         raise ExportError("Google credentials file missing or symlink.")
     if os.name == "posix" and (credentials_path.stat().st_mode & 0o077):
@@ -515,6 +562,8 @@ def _default_gspread_opener(credentials_path: Path, spreadsheet_id: str):
             "Install with: .venv/bin/python -m pip install -r requirements-gsheets.txt"
         ) from exc
     client = gspread.service_account(filename=str(credentials_path))
+    if hasattr(client, "set_timeout"):
+        client.set_timeout(valid_timeout)
     return client.open_by_key(spreadsheet_id)
 
 
@@ -523,34 +572,46 @@ def export_to_gsheets(
     spreadsheet_id: str,
     credentials_path: Optional[Path] = None,
     opener: Optional[Callable[[Path, str], Any]] = None,
+    timeout: int = DEFAULT_GSHEETS_TIMEOUT,
+    ipv4_only: bool = False,
 ) -> Dict[str, int]:
     """Writes only data_* tabs to a Google Sheet using RAW input mode; user tabs stay untouched."""
     if not (spreadsheet_id or "").strip():
         raise ExportError("Spreadsheet ID is missing.")
-    open_fn = opener or _default_gspread_opener
+    valid_timeout = _validate_timeout(timeout)
     cred = credentials_path.expanduser() if credentials_path else Path()
-    spreadsheet = open_fn(cred, spreadsheet_id.strip())
 
-    existing = {ws.title: ws for ws in spreadsheet.worksheets()}
-    updated: Dict[str, int] = {}
-
-    for tab_name, (headers, rows) in tabs.items():
-        if not tab_name.startswith(ALLOWED_TAB_PREFIX):
-            raise ExportError(f"Security abort: only '{ALLOWED_TAB_PREFIX}*' tabs may be written.")
-        payload = [headers] + rows
-        num_rows = max(len(payload), 2)
-        num_cols = max(len(headers), 1)
-        ws = existing.get(tab_name)
-        if ws is None:
-            ws = spreadsheet.add_worksheet(title=tab_name, rows=num_rows, cols=num_cols)
+    def _run_upload() -> Dict[str, int]:
+        if opener is not None:
+            spreadsheet = opener(cred, spreadsheet_id.strip())
         else:
-            ws.clear()
-            if getattr(ws, "row_count", 0) < num_rows or getattr(ws, "col_count", 0) < num_cols:
-                ws.resize(rows=num_rows, cols=num_cols)
-        ws.update(range_name="A1", values=payload, value_input_option="RAW")
-        updated[tab_name] = len(rows)
+            spreadsheet = _default_gspread_opener(cred, spreadsheet_id.strip(), timeout=valid_timeout)
 
-    return updated
+        existing = {ws.title: ws for ws in spreadsheet.worksheets()}
+        updated: Dict[str, int] = {}
+
+        for tab_name, (headers, rows) in tabs.items():
+            if not tab_name.startswith(ALLOWED_TAB_PREFIX):
+                raise ExportError(f"Security abort: only '{ALLOWED_TAB_PREFIX}*' tabs may be written.")
+            payload = [headers] + rows
+            num_rows = max(len(payload), 2)
+            num_cols = max(len(headers), 1)
+            ws = existing.get(tab_name)
+            if ws is None:
+                ws = spreadsheet.add_worksheet(title=tab_name, rows=num_rows, cols=num_cols)
+            else:
+                ws.clear()
+                if getattr(ws, "row_count", 0) < num_rows or getattr(ws, "col_count", 0) < num_cols:
+                    ws.resize(rows=num_rows, cols=num_cols)
+            ws.update(range_name="A1", values=payload, value_input_option="RAW")
+            updated[tab_name] = len(rows)
+
+        return updated
+
+    if ipv4_only:
+        with _ipv4_only_context():
+            return _run_upload()
+    return _run_upload()
 
 
 def run_export(
@@ -565,6 +626,8 @@ def run_export(
     export_format: str = "tabs",
     out_file: Optional[Path] = None,
     include_transfers: bool = False,
+    timeout: int = DEFAULT_GSHEETS_TIMEOUT,
+    ipv4_only: bool = False,
 ) -> Dict[str, Any]:
     """Liest das Warehouse im Read-only-Modus und exportiert im gewünschten Format."""
     if redact_mode is not None and redact_mode not in VALID_REDACT_MODES:
@@ -625,5 +688,7 @@ def run_export(
             spreadsheet_id=spreadsheet_id,
             credentials_path=credentials_path,
             opener=gsheets_opener,
+            timeout=timeout,
+            ipv4_only=ipv4_only,
         )
     return result

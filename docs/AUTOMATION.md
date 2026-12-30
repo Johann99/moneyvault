@@ -25,8 +25,8 @@ Keep your local DuckDB warehouse fresh automatically — and optionally mirror c
 # Privacy-first default: aggregated summary tabs only (no individual transaction text)
 .venv/bin/python scripts/export.py --spreadsheet-id "<SPREADSHEET_ID>" --yes-cloud-export
 
-# Full export: also includes cleaned data_transactions tab
-.venv/bin/python scripts/export.py --spreadsheet-id "<SPREADSHEET_ID>" --yes-cloud-export --full
+# Full export: also includes cleaned data_transactions tab (add --ipv4 on hosts with flaky IPv6; default timeout: 30s)
+.venv/bin/python scripts/export.py --spreadsheet-id "<SPREADSHEET_ID>" --yes-cloud-export --full --ipv4
 
 # Local CSV bundle only (no cloud upload)
 .venv/bin/python scripts/export.py --out-dir ~/.config/moneyvault/exports

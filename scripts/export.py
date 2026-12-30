@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from warehouse.config import default_base_dir  # noqa: E402
-from warehouse.export import ExportError, run_export  # noqa: E402
+from warehouse.export import DEFAULT_GSHEETS_TIMEOUT, ExportError, run_export  # noqa: E402
 
 
 def main() -> int:
@@ -48,6 +48,17 @@ def main() -> int:
         "--yes-cloud-export",
         action="store_true",
         help="Explicitly confirm uploading selected tabs to Google Sheets",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_GSHEETS_TIMEOUT,
+        help=f"HTTP timeout in seconds for Google Sheets API (default: {DEFAULT_GSHEETS_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--ipv4",
+        action="store_true",
+        help="Force IPv4 for Google Sheets API requests (useful on hosts with flaky IPv6)",
     )
     parser.add_argument(
         "--full",
@@ -95,6 +106,8 @@ def main() -> int:
         export_format=args.export_format,
         out_file=args.out_file,
         include_transfers=args.include_transfers,
+        timeout=args.timeout,
+        ipv4_only=args.ipv4,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

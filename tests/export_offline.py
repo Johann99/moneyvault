@@ -5,8 +5,11 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
+import types
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -241,6 +244,84 @@ def main() -> None:
         finally:
             sys.stdout = old
         assert json.loads(buf.getvalue())["tabs"]["data_transactions"] == 2
+
+        # 7. Google Sheets timeout (default 30s + custom) & --ipv4 Flag testen
+        from warehouse.export import DEFAULT_GSHEETS_TIMEOUT, _ipv4_only_context
+
+        assert DEFAULT_GSHEETS_TIMEOUT == 30
+        seen_timeouts = []
+        fake_cred = base / "sa.json"
+        fake_cred.write_text("{}", encoding="utf-8")
+        os.chmod(fake_cred, 0o600)
+
+        class FakeGspreadClient:
+            def set_timeout(self, t):
+                seen_timeouts.append(t)
+
+            def open_by_key(self, sid):
+                assert sid == "sheet-123"
+                return FakeSpreadsheet()
+
+        fake_gspread = types.SimpleNamespace(service_account=lambda filename: FakeGspreadClient())
+        with patch.dict(sys.modules, {"gspread": fake_gspread}):
+            export_to_gsheets({"data_overview": (["a"], [["1"]])}, "sheet-123", credentials_path=fake_cred)
+            export_to_gsheets(
+                {"data_overview": (["a"], [["1"]])},
+                "sheet-123",
+                credentials_path=fake_cred,
+                timeout=15,
+                ipv4_only=True,
+            )
+        assert seen_timeouts == [30, 15]
+
+        # Ungültiger Timeout muss ExportError auslösen
+        try:
+            export_to_gsheets({"data_overview": (["a"], [["1"]])}, "sheet-123", opener=lambda _c, _s: fake_sheet, timeout=0)
+        except ExportError:
+            pass
+        else:
+            raise AssertionError("ExportError für timeout=0 erwartet")
+
+        # _ipv4_only_context erzwingt AF_INET und stellt socket.getaddrinfo danach wieder her
+        orig_gai = socket.getaddrinfo
+        seen_families = []
+
+        def fake_gai(host, port, family=0, type=0, proto=0, flags=0):
+            seen_families.append(family)
+            return []
+
+        socket.getaddrinfo = fake_gai
+        try:
+            with _ipv4_only_context():
+                socket.getaddrinfo("sheets.googleapis.com", 443)
+            assert seen_families == [socket.AF_INET]
+            assert socket.getaddrinfo is fake_gai
+        finally:
+            socket.getaddrinfo = orig_gai
+
+        # CLI-Flags --ipv4 und --timeout Ende-zu-Ende prüfen
+        with patch.dict(sys.modules, {"gspread": fake_gspread}):
+            sys.argv = [
+                "export",
+                "--db",
+                str(db_path),
+                "--spreadsheet-id",
+                "sheet-123",
+                "--credentials",
+                str(fake_cred),
+                "--yes-cloud-export",
+                "--timeout",
+                "25",
+                "--ipv4",
+            ]
+            buf = io.StringIO()
+            old = sys.stdout
+            try:
+                sys.stdout = buf
+                assert export_cli.main() == 0
+            finally:
+                sys.stdout = old
+        assert seen_timeouts[-1] == 25
 
     print("OK")
 
