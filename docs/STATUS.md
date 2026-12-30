@@ -1,5 +1,7 @@
 # Project Status & Roadmap
 
+**Current stage: Early Beta.** Core ingestion, deduplication, matching, MCP server, exporter, and setup wizards are covered by 7 synthetic offline test suites, while live bank testing so far covers C24, N26, PayPal, and Trade Republic. Feedback and provider reports are welcome.
+
 ## What Works Today
 
 | Component | Status | Notes |

@@ -2,6 +2,9 @@
 
 **Private, local-first EU banking & depot aggregator for any LLM — free, secure, and 100% under your control.**
 
+> [!NOTE]
+> **Early Beta:** MoneyVault is an early-stage open-source project and has only been tested with a handful of providers so far (C24, N26, PayPal, Trade Republic). Other EU banks may behave slightly differently (e.g. OAuth domains, date fields, or transaction IDs). Everything is strictly read-only, but please double-check important numbers and feel free to open an issue if your bank behaves unexpectedly.
+
 Pull all your European bank accounts, **PayPal**, and brokerage depots (including **Trade Republic**) into **one local database you control**, then plug in **any LLM you already use** (Claude, ChatGPT, Gemini, Antigravity, Cursor, or a local model via Ollama) to prepare your taxes, catch subscription traps, audit contracts, spot missing refunds, or track your net worth.
 
 ---
