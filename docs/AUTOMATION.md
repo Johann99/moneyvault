@@ -14,8 +14,8 @@ Keep your local DuckDB warehouse fresh automatically — and optionally mirror c
    ```
 2. In Google Cloud Console, enable the **Google Sheets API**, create a **Service Account**, download its JSON key outside Git, and lock down permissions:
    ```sh
-   mv ~/Downloads/service-account.json ~/.config/personal-finance/google-service-account.json
-   chmod 600 ~/.config/personal-finance/google-service-account.json
+   mv ~/Downloads/service-account.json ~/.config/moneyvault/google-service-account.json
+   chmod 600 ~/.config/moneyvault/google-service-account.json
    ```
 3. Create a private Google Sheet, share it as **Editor** with the service account email, and copy `<SPREADSHEET_ID>` from the URL.
 
@@ -29,7 +29,7 @@ Keep your local DuckDB warehouse fresh automatically — and optionally mirror c
 .venv/bin/python scripts/export.py --spreadsheet-id "<SPREADSHEET_ID>" --yes-cloud-export --full
 
 # Local CSV bundle only (no cloud upload)
-.venv/bin/python scripts/export.py --out-dir ~/.config/personal-finance/exports
+.venv/bin/python scripts/export.py --out-dir ~/.config/moneyvault/exports
 ```
 
 Only `data_*` tabs (`data_overview`, `data_balances`, `data_cashflow`, `data_depot_positions`, `data_depot_tax`, and optionally `data_transactions`) are ever touched. Your own tabs (charts, budgets, notes) remain intact.
@@ -44,10 +44,10 @@ Tip: Open the local Web UI (`scripts/ui.py` → Step 6c) to copy these templates
 
 `Persistent=true` catches up automatically if your laptop was powered off.
 
-1. `~/.config/systemd/user/personal-finance-sync.service`:
+1. `~/.config/systemd/user/moneyvault-sync.service`:
    ```ini
    [Unit]
-   Description=Personal Finance Incremental Sync
+   Description=MoneyVault Incremental Sync
 
    [Service]
    Type=oneshot
@@ -56,10 +56,10 @@ Tip: Open the local Web UI (`scripts/ui.py` → Step 6c) to copy these templates
    ```
    *(To chain Google Sheets export on success, append `&& .venv/bin/python scripts/export.py --spreadsheet-id "<ID>" --yes-cloud-export`.)*
 
-2. `~/.config/systemd/user/personal-finance-sync.timer`:
+2. `~/.config/systemd/user/moneyvault-sync.timer`:
    ```ini
    [Unit]
-   Description=Daily Personal Finance Sync
+   Description=Daily MoneyVault Sync
 
    [Timer]
    OnCalendar=daily
@@ -73,8 +73,8 @@ Tip: Open the local Web UI (`scripts/ui.py` → Step 6c) to copy these templates
 3. Enable & verify:
    ```sh
    systemctl --user daemon-reload
-   systemctl --user enable --now personal-finance-sync.timer
-   systemctl --user list-timers personal-finance-sync.timer
+   systemctl --user enable --now moneyvault-sync.timer
+   systemctl --user list-timers moneyvault-sync.timer
    ```
 
 *(Classic `cron` alternative: `15 8 * * * cd /PATH/TO/REPO && .venv/bin/python scripts/sync.py >/dev/null`.)*
@@ -83,14 +83,14 @@ Tip: Open the local Web UI (`scripts/ui.py` → Step 6c) to copy these templates
 
 ### macOS (`launchd` LaunchAgent)
 
-1. `~/Library/LaunchAgents/com.personal-finance.sync.plist`:
+1. `~/Library/LaunchAgents/com.moneyvault.sync.plist`:
    ```xml
    <?xml version="1.0" encoding="UTF-8"?>
    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
    <plist version="1.0">
    <dict>
      <key>Label</key>
-     <string>com.personal-finance.sync</string>
+     <string>com.moneyvault.sync</string>
      <key>WorkingDirectory</key>
      <string>/PATH/TO/REPO</string>
      <key>ProgramArguments</key>
@@ -107,17 +107,17 @@ Tip: Open the local Web UI (`scripts/ui.py` → Step 6c) to copy these templates
        <integer>15</integer>
      </dict>
      <key>StandardOutPath</key>
-     <string>/PATH/TO/HOME/.config/personal-finance/sync.log</string>
+     <string>/PATH/TO/HOME/.config/moneyvault/sync.log</string>
      <key>StandardErrorPath</key>
-     <string>/PATH/TO/HOME/.config/personal-finance/sync.err.log</string>
+     <string>/PATH/TO/HOME/.config/moneyvault/sync.err.log</string>
    </dict>
    </plist>
    ```
 
 2. Load & verify:
    ```sh
-   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.personal-finance.sync.plist
-   launchctl list | grep personal-finance
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.moneyvault.sync.plist
+   launchctl list | grep moneyvault
    ```
 
 ---

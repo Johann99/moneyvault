@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 from typing import Any, Dict, Optional
 
+from warehouse.config import default_base_dir
 from warehouse.query import (
     DEFAULT_MAX_ROWS,
     QueryError,
@@ -21,7 +22,7 @@ from warehouse.query import (
     warehouse_overview,
 )
 
-SERVER_INFO = {"name": "personal-finance", "version": "0.1.0"}
+SERVER_INFO = {"name": "moneyvault", "version": "0.1.0"}
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
@@ -93,7 +94,7 @@ TOOLS = [
 RESOURCES = [
     {
         "uri": "finance://schema",
-        "name": "Personal Finance DuckDB Schema & Overview",
+        "name": "MoneyVault DuckDB Schema & Overview",
         "description": "Self-describing data contract for all analytics, normalized, and raw tables.",
         "mimeType": "application/json",
     }
@@ -229,7 +230,7 @@ def serve_stdio(db_path: str, stdin=None, stdout=None) -> int:
 
 
 def main() -> int:
-    default_db = str(Path.home() / ".config/personal-finance/warehouse.duckdb")
+    default_db = str(default_base_dir() / "warehouse.duckdb")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default=default_db, help="Pfad zur lokalen DuckDB-Datei")
     args = parser.parse_args()

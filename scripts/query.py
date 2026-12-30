@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from warehouse.config import default_base_dir  # noqa: E402
 from warehouse.query import (  # noqa: E402
     DEFAULT_MAX_ROWS,
     QueryError,
@@ -22,7 +23,7 @@ from warehouse.query import (  # noqa: E402
 
 
 def main() -> int:
-    default_db = str(Path.home() / ".config/personal-finance/warehouse.duckdb")
+    default_db = str(default_base_dir() / "warehouse.duckdb")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default=default_db, help="Path to local DuckDB file")
     sub = parser.add_subparsers(dest="command", required=True)

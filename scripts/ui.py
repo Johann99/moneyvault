@@ -9,11 +9,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from warehouse.config import default_base_dir  # noqa: E402
 from warehouse.web_ui import create_server  # noqa: E402
 
 
 def main() -> int:
-    default_base = Path.home() / ".config/personal-finance"
+    default_base = default_base_dir()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765, help="Local port on 127.0.0.1 (default: 8765)")
     parser.add_argument("--base-dir", type=Path, default=default_base, help="Local config directory")
@@ -23,7 +24,7 @@ def main() -> int:
 
     server, state = create_server(ROOT, args.base_dir, db_path=args.db, port=args.port)
     url = f"http://127.0.0.1:{server.server_port}/?token={state.token}"
-    print("Personal Finance · Local Web UI running on 127.0.0.1 (Press Ctrl+C to stop).")
+    print("MoneyVault · Local Web UI running on 127.0.0.1 (Press Ctrl+C to stop).")
     print("Open in browser:", url)
     if not args.no_browser:
         webbrowser.open(url)

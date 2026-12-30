@@ -50,7 +50,7 @@ def main() -> int:
         "banks",
         nargs="*",
         metavar="BANK",
-        help="Provider names (default: from ~/.config/personal-finance/config.json or saved sessions)",
+        help="Provider names (default: from ~/.config/moneyvault/config.json or saved sessions)",
     )
     parser.add_argument("--db", default=str(bi.BASE / "warehouse.duckdb"), help="Path to local DuckDB file")
     parser.add_argument("--overlap-days", type=int, default=DEFAULT_OVERLAP_DAYS, help="Overlap buffer in days (default: 7)")

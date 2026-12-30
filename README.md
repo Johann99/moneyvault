@@ -1,4 +1,4 @@
-# Personal Finance 🫰🇪🇺
+# MoneyVault 🫰🇪🇺
 
 **Private, local-first EU banking & depot aggregator for any LLM — free, secure, and 100% under your control.**
 
@@ -6,9 +6,9 @@ Pull all your European bank accounts, **PayPal**, and brokerage depots (includin
 
 ---
 
-## Why Personal Finance?
+## Why MoneyVault?
 
-| | Commercial finance apps | **Personal Finance** |
+| | Commercial finance apps | **MoneyVault** |
 |---|---|---|
 | **Cost** | Monthly subscription / upsells | **Free** (uses Enable Banking personal AIS) |
 | **Data ownership** | Stored on third-party servers | **100% local** on your own machine (`chmod 600`) |
@@ -17,7 +17,7 @@ Pull all your European bank accounts, **PayPal**, and brokerage depots (includin
 | **Security** | Black-box cloud backend | **Open-source & read-only** (balances & history only) |
 
 ### Built for trust and simplicity
-- **You keep full control of your data**: Raw responses, private keys, sessions, and your DuckDB database live strictly outside Git in `~/.config/personal-finance/` (`0700` / `0600`). Nothing leaves your machine unless you explicitly opt in.
+- **You keep full control of your data**: Raw responses, private keys, sessions, and your DuckDB database live strictly outside Git in `~/.config/moneyvault/` (`0700` / `0600`). Nothing leaves your machine unless you explicitly opt in.
 - **Strictly read-only**: Uses regulated EU Open Banking (AIS) for balances and transaction history only. Your LLM connects through a locked-down `read_only=True` sandbox (`enable_external_access=False`) with zero access to keys or bank sessions.
 - **2,500+ EU banks, PayPal & Trade Republic**: Connects directly to European banks **and PayPal** via [Enable Banking](https://enablebanking.com/) (ING, DKB, C24, N26, Sparkasse, Comdirect, Revolut, PayPal, and more) alongside **Trade Republic** depot support.
 - **Clean numbers out of the box**: Automatic deduplication, change historization, and non-destructive matching for internal transfers and PayPal bank debits — so expenses are never double-counted.
@@ -63,7 +63,7 @@ Pick whichever feels easiest — both run 100% locally with zero extra dependenc
 
 The wizard walks you through 4 simple steps:
 1. Connect your free personal [Enable Banking AIS app](https://enablebanking.com/docs/api/linked-accounts/) (redirect URL `https://localhost:8443/callback`).
-2. Search and pick your EU banks (`~/.config/personal-finance/config.json`).
+2. Search and pick your EU banks (`~/.config/moneyvault/config.json`).
 3. Authorize read-only access (up to 180 days per consent) for your banks and PayPal, and optionally connect your Trade Republic depot.
 4. Copy your pre-filled **MCP config** for your LLM — or opt into exporting clean summary tabs to **Google Sheets** for mobile access from your phone.
 
@@ -81,10 +81,10 @@ The wizard walks you through 4 simple steps:
 .venv/bin/python scripts/query.py cashflow
 
 # Run the local read-only MCP server (stdio) for any MCP-compatible LLM client
-.venv/bin/python -m warehouse.mcp_server --db ~/.config/personal-finance/warehouse.duckdb
+.venv/bin/python -m warehouse.mcp_server --db ~/.config/moneyvault/warehouse.duckdb
 
 # Optional: export clean summary tabs to local CSV or Google Sheets
-.venv/bin/python scripts/export.py --out-dir ~/.config/personal-finance/exports
+.venv/bin/python scripts/export.py --out-dir ~/.config/moneyvault/exports
 ```
 
 ---

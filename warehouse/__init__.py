@@ -1,6 +1,13 @@
 """Lokales DuckDB-Warehouse mit Roh-, Normalisierungs-, Matching-, Sync- und Lese-Schicht."""
 
-from warehouse.config import ConfigError, bank_slug, configured_banks, load_user_config, resolve_bank_config
+from warehouse.config import (
+    ConfigError,
+    bank_slug,
+    configured_banks,
+    default_base_dir,
+    load_user_config,
+    resolve_bank_config,
+)
 from warehouse.export import ExportError, build_export_tabs, export_to_csv_dir, export_to_gsheets, run_export
 from warehouse.ingest import ingest_imports_dir, ingest_run, open_warehouse
 from warehouse.matching import run_matching

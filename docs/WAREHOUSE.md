@@ -1,6 +1,6 @@
 # DuckDB Warehouse Architecture
 
-DuckDB runs embedded as a single local file (`~/.config/personal-finance/warehouse.duckdb`, mode `0600`) with zero background services and full SQL analytics (`DECIMAL(18, 2)` precision, window functions, JSON support).
+DuckDB runs embedded as a single local file (`~/.config/moneyvault/warehouse.duckdb`, mode `0600`) with zero background services and full SQL analytics (`DECIMAL(18, 2)` precision, window functions, JSON support).
 
 ## Three-Layer Schema
 

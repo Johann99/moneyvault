@@ -109,7 +109,7 @@ def save_env_config(repo_root: Path, app_id: str, key_path: str, fix_key_perms: 
         raise SetupError("Invalid PEM key file path.")
     resolved_key = Path(clean_key).expanduser()
     if _is_inside(resolved_key, repo_root):
-        raise SetupError("The private RSA key must be stored outside this Git repository (e.g. ~/.config/personal-finance/).")
+        raise SetupError("The private RSA key must be stored outside this Git repository (e.g. ~/.config/moneyvault/).")
     if not resolved_key.is_file():
         raise SetupError("PEM key file not found at the specified path.")
     if os.name == "posix" and (resolved_key.stat().st_mode & 0o077):
@@ -137,7 +137,7 @@ def save_user_config(
     psu_type: str = DEFAULT_PSU_TYPE,
     language: str = DEFAULT_LANGUAGE,
 ) -> Dict[str, Any]:
-    """Validiert und speichert ~/.config/personal-finance/config.json sicher mit Modus 600."""
+    """Validates and saves ~/.config/moneyvault/config.json securely with mode 600."""
     try:
         norm_country = normalize_country(country, DEFAULT_COUNTRY)
         clean_banks: List[Dict[str, Any]] = []
@@ -177,7 +177,7 @@ def mcp_config_snippet(repo_root: Path, db_path: Path) -> Dict[str, Any]:
     venv_py = repo_root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     return {
         "mcpServers": {
-            "personal-finance": {
+            "moneyvault": {
                 "command": str(venv_py),
                 "args": ["-m", "warehouse.mcp_server", "--db", str(db_path)],
                 "cwd": str(repo_root),
@@ -204,16 +204,16 @@ def generate_automation_snippets(
         )
 
     linux_systemd = (
-        "# 1) ~/.config/systemd/user/personal-finance-sync.service\n"
+        "# 1) ~/.config/systemd/user/moneyvault-sync.service\n"
         "[Unit]\n"
-        "Description=Personal Finance Incremental Sync\n\n"
+        "Description=MoneyVault Incremental Sync\n\n"
         "[Service]\n"
         "Type=oneshot\n"
         f"WorkingDirectory={repo}\n"
         f"ExecStart=/bin/sh -c '{cmd}'\n\n"
-        "# 2) ~/.config/systemd/user/personal-finance-sync.timer\n"
+        "# 2) ~/.config/systemd/user/moneyvault-sync.timer\n"
         "[Unit]\n"
-        "Description=Daily Personal Finance Sync\n\n"
+        "Description=Daily MoneyVault Sync\n\n"
         "[Timer]\n"
         "OnCalendar=daily\n"
         "RandomizedDelaySec=30m\n"
@@ -221,15 +221,15 @@ def generate_automation_snippets(
         "[Install]\n"
         "WantedBy=timers.target\n\n"
         "# 3) Enable:\n"
-        "systemctl --user daemon-reload && systemctl --user enable --now personal-finance-sync.timer"
+        "systemctl --user daemon-reload && systemctl --user enable --now moneyvault-sync.timer"
     )
 
     macos_launchd = (
-        f"# File: ~/Library/LaunchAgents/com.personal-finance.sync.plist\n"
+        f"# File: ~/Library/LaunchAgents/com.moneyvault.sync.plist\n"
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
         '<plist version="1.0"><dict>\n'
-        "  <key>Label</key><string>com.personal-finance.sync</string>\n"
+        "  <key>Label</key><string>com.moneyvault.sync</string>\n"
         f"  <key>WorkingDirectory</key><string>{repo}</string>\n"
         f"  <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{cmd}</string></array>\n"
         "  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>8</integer><key>Minute</key><integer>15</integer></dict>\n"
@@ -237,7 +237,7 @@ def generate_automation_snippets(
         f"  <key>StandardErrorPath</key><string>{cfg_dir}/sync.err.log</string>\n"
         "</dict></plist>\n\n"
         "# Load:\n"
-        "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.personal-finance.sync.plist"
+        "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.moneyvault.sync.plist"
     )
 
     wsl_cmd = f'wsl.exe -e bash -lc "cd {repo} && {cmd}"'

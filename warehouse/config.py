@@ -9,6 +9,15 @@ DEFAULT_COUNTRY = "DE"
 DEFAULT_PSU_TYPE = "personal"
 DEFAULT_LANGUAGE = "de"
 
+
+def default_base_dir() -> Path:
+    """Returns ~/.config/moneyvault (falling back to existing legacy ~/.config/personal-finance)."""
+    primary = Path.home() / ".config/moneyvault"
+    legacy = Path.home() / ".config/personal-finance"
+    if not primary.exists() and legacy.is_dir():
+        return legacy
+    return primary
+
 # Bewährte Anbieter-Defaults; weitere Banken funktionieren ohne Codeänderung über config.json oder CLI.
 BUILTIN_BANK_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "C24": {"auth_method": "PUSH_OTP", "auth_hosts": []},
@@ -60,7 +69,7 @@ def normalize_hosts(hosts: Optional[Sequence[str]]) -> List[str]:
 
 
 def load_user_config(base_dir: Path) -> Dict[str, Any]:
-    """Lädt ~/.config/personal-finance/config.json, falls vorhanden."""
+    """Loads ~/.config/moneyvault/config.json if present."""
     cfg_path = base_dir / "config.json"
     if not cfg_path.is_file():
         return {

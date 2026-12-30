@@ -5,7 +5,7 @@ UI_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Personal Finance · Local Setup</title>
+<title>MoneyVault · Local Setup</title>
 <style>
   :root {
     --bg: #f6f8fb;
@@ -168,7 +168,7 @@ UI_HTML = r"""<!doctype html>
 <body>
 <header>
   <div class="brand">
-    <span>Personal Finance</span>
+    <span>MoneyVault</span>
     <span class="pill">100% Local · Read-only</span>
   </div>
   <div style="display:flex; gap:8px; align-items:center;">
@@ -195,7 +195,7 @@ UI_HTML = r"""<!doctype html>
       <h2>EU Banking Aggregator · Local Setup</h2>
       <p class="hint">
         This interface runs strictly on your own machine (<code>127.0.0.1</code>). Keys, bank sessions, and your
-        DuckDB warehouse stay private under <code>~/.config/personal-finance/</code>.
+        DuckDB warehouse stay private under <code>~/.config/moneyvault/</code>.
       </p>
       <div class="grid" id="status-cards"></div>
       <div class="actions">
@@ -212,13 +212,13 @@ UI_HTML = r"""<!doctype html>
       <p class="hint">
         Create a free personal <strong>AIS</strong> app (read-only) at Enable Banking with redirect URL
         <code>https://localhost:8443/callback</code> and save your private PEM key
-        <strong>outside</strong> this Git repository (e.g. <code>~/.config/personal-finance/enable-banking.pem</code>).
+        <strong>outside</strong> this Git repository (e.g. <code>~/.config/moneyvault/enable-banking.pem</code>).
       </p>
       <div id="env-status-line" style="margin-bottom:12px;"></div>
       <label for="app-id">Enable Banking App ID (UUID)</label>
       <input id="app-id" type="password" placeholder="e.g. 12345678-1234-1234-1234-123456789abc" autocomplete="off">
       <label for="key-path">Path to local PEM private key</label>
-      <input id="key-path" type="text" placeholder="~/.config/personal-finance/enable-banking.pem">
+      <input id="key-path" type="text" placeholder="~/.config/moneyvault/enable-banking.pem">
       <div class="actions">
         <button class="btn" onclick="saveEnv()">Save .env securely (mode 600)</button>
         <button class="btn secondary" onclick="showStep('banks')">Next: Banks →</button>
@@ -232,7 +232,7 @@ UI_HTML = r"""<!doctype html>
       <h2>Step 3 · Choose Your EU Banks</h2>
       <p class="hint">
         Works with any bank in the Enable Banking directory (e.g. ING-DiBa, DKB, C24, N26, PayPal, Sparkasse, Revolut).
-        Saved locally to <code>~/.config/personal-finance/config.json</code>.
+        Saved locally to <code>~/.config/moneyvault/config.json</code>.
       </p>
       <div class="row">
         <div>
@@ -356,7 +356,7 @@ UI_HTML = r"""<!doctype html>
       <div class="row">
         <div>
           <label for="export-out-dir">Local CSV output folder (optional)</label>
-          <input id="export-out-dir" type="text" placeholder="~/.config/personal-finance/exports">
+          <input id="export-out-dir" type="text" placeholder="~/.config/moneyvault/exports">
         </div>
         <div>
           <label for="export-sheet-id">Google Spreadsheet ID (optional)</label>
@@ -364,7 +364,7 @@ UI_HTML = r"""<!doctype html>
         </div>
       </div>
       <label for="export-creds">Google Service Account JSON path (only for Google Sheets, mode 600)</label>
-      <input id="export-creds" type="text" placeholder="~/.config/personal-finance/google-service-account.json">
+      <input id="export-creds" type="text" placeholder="~/.config/moneyvault/google-service-account.json">
       <label class="checkline">
         <input id="export-full" type="checkbox" onchange="loadAutomation()">
         Also export cleaned individual transactions (<code>data_transactions</code>)

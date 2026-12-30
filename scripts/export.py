@@ -13,12 +13,14 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from warehouse.config import default_base_dir  # noqa: E402
 from warehouse.export import ExportError, run_export  # noqa: E402
 
 
 def main() -> int:
-    default_db = str(Path.home() / ".config/personal-finance/warehouse.duckdb")
-    default_creds = Path.home() / ".config/personal-finance/google-service-account.json"
+    base = default_base_dir()
+    default_db = str(base / "warehouse.duckdb")
+    default_creds = base / "google-service-account.json"
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default=default_db, help="Path to local DuckDB file")

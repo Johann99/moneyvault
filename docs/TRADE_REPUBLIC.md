@@ -24,7 +24,7 @@ Implemented in [connectors/trade_republic.py](../connectors/trade_republic.py) a
 
 # Import a local CSV export (idempotent on repeated runs)
 .venv/bin/python -m connectors.trade_republic \
-  --db ~/.config/personal-finance/warehouse.duckdb \
+  --db ~/.config/moneyvault/warehouse.duckdb \
   --csv "/path/to/trade_republic_export.csv"
 ```
 

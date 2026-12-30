@@ -30,10 +30,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from warehouse.config import ConfigError, bank_slug, resolve_bank_config  # noqa: E402
+from warehouse.config import ConfigError, bank_slug, default_base_dir, resolve_bank_config  # noqa: E402
 
 CALLBACK = "https://localhost:8443/callback"
-BASE = Path.home() / ".config/personal-finance"
+BASE = default_base_dir()
 BANKS = ("C24", "N26", "PayPal")
 AUTH_HOSTS = {
     "C24": (),

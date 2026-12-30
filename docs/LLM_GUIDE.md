@@ -21,13 +21,13 @@ Run `scripts/ui.py` (Step 6a) or `scripts/setup.py` to copy this snippet with yo
 ```json
 {
   "mcpServers": {
-    "personal-finance": {
+    "moneyvault": {
       "command": "/PATH/TO/REPO/.venv/bin/python",
       "args": [
         "-m",
         "warehouse.mcp_server",
         "--db",
-        "/PATH/TO/HOME/.config/personal-finance/warehouse.duckdb"
+        "/PATH/TO/HOME/.config/moneyvault/warehouse.duckdb"
       ],
       "cwd": "/PATH/TO/REPO"
     }

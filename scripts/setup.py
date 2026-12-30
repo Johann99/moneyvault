@@ -1,4 +1,4 @@
-"""Interactive terminal setup wizard for Personal Finance (Linux, macOS, WSL2)."""
+"""Interactive terminal setup wizard for MoneyVault (Linux, macOS, WSL2)."""
 
 import argparse
 from datetime import date
@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from connectors.trade_republic import ingest_trade_republic_csv  # noqa: E402
+from warehouse.config import default_base_dir  # noqa: E402
 from warehouse.ingest import WarehouseError, ingest_imports_dir, open_warehouse  # noqa: E402
 from warehouse.matching import run_matching  # noqa: E402
 from warehouse.setup_wizard import (  # noqa: E402
@@ -45,7 +46,7 @@ def _ask_yes_no(prompt: str, default_yes: bool = False) -> bool:
 def print_status(status: dict) -> None:
     env = status["env"]
     wh = status["warehouse"]
-    print("\n=== Personal Finance · Status ===")
+    print("\n=== MoneyVault · Status ===")
     print(f"  {_mark(env['configured'])} Enable Banking (.env + PEM key outside Git, mode 600)")
     print(f"  {_mark(bool(status['banks']))} Configured banks: {', '.join(status['banks']) or 'none yet'}")
     for plan in status["sync_plans"]:
@@ -72,7 +73,7 @@ def run_wizard(repo_root: Path, base_dir: Path, db_path: Path) -> int:
     # Step 1: Enable Banking (.env)
     if not status["env"]["configured"] or _ask_yes_no("Step 1: Reconfigure Enable Banking (.env)?", False):
         print("\nNote: Create a personal AIS app at Enable Banking with callback https://localhost:8443/callback")
-        print("and store your PEM private key outside this repo (e.g. ~/.config/personal-finance/enable-banking.pem).")
+        print("and store your PEM private key outside this repo (e.g. ~/.config/moneyvault/enable-banking.pem).")
         if _ask_yes_no("Save Enable Banking App ID and PEM key path now?", not status["env"]["configured"]):
             app_id = _ask("ENABLE_BANKING_APP_ID (UUID)")
             default_key = status["env"]["key_path_display"] or str(base_dir / "enable-banking.pem")
@@ -85,7 +86,7 @@ def run_wizard(repo_root: Path, base_dir: Path, db_path: Path) -> int:
 
     # Step 2: Country & Banks (config.json)
     cfg = status["config"]
-    if not cfg["banks"] or _ask_yes_no("Step 2: Edit bank list (~/.config/personal-finance/config.json)?", False):
+    if not cfg["banks"] or _ask_yes_no("Step 2: Edit bank list (~/.config/moneyvault/config.json)?", False):
         country = _ask("Default country code (ISO-2)", cfg.get("country", "DE")).upper()
         print("Tip: Find exact bank names anytime with:")
         print(f"  .venv/bin/python scripts/discover_banks.py --country {country} --search <keyword>")
@@ -166,7 +167,7 @@ def run_wizard(repo_root: Path, base_dir: Path, db_path: Path) -> int:
 
 
 def main() -> int:
-    default_base = Path.home() / ".config/personal-finance"
+    default_base = default_base_dir()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-dir", type=Path, default=default_base, help="Local config directory")
     parser.add_argument("--db", type=Path, help="Path to local DuckDB file")

@@ -14,7 +14,7 @@ Use the discovery CLI to look up exact provider names in the Enable Banking dire
 .venv/bin/python scripts/discover_banks.py --country DE --search ing dkb c24 paypal
 ```
 
-Save your banks locally in `~/.config/personal-finance/config.json` (see `config.json.example`), or configure them via `scripts/ui.py` / `scripts/setup.py`.
+Save your banks locally in `~/.config/moneyvault/config.json` (see `config.json.example`), or configure them via `scripts/ui.py` / `scripts/setup.py`.
 
 ## Authorizing & Fetching a Bank
 
@@ -41,7 +41,7 @@ Useful options:
 
 ## Local Storage Layout
 
-All fetched data is stored locally in plaintext under `~/.config/personal-finance/` (mode `700`):
+All fetched data is stored locally in plaintext under `~/.config/moneyvault/` (mode `700`):
 - `imports/<BANK>/<TIMESTAMP>/index.json` — run metadata and stable account metadata (`identification_hash`, currency, account type, product)
 - `imports/<BANK>/<TIMESTAMP>/konto-N/` — raw paginated JSON responses (`page-XXXX.json`), `balances.json`, and anonymized `report.json`
 - `<BANK>-import-session.json` — saved session per provider (reused automatically while valid)
