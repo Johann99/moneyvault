@@ -420,6 +420,7 @@ VIEW_STATEMENTS = [
                 PARTITION BY l.tx_key
                 ORDER BY
                     CASE l.confidence WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
+                    CASE WHEN LOWER(COALESCE(rc.sender_domain, '')) LIKE '%paypal%' THEN 1 ELSE 0 END ASC,
                     CASE rc.doc_type
                         WHEN 'invoice' THEN 0
                         WHEN 'contract' THEN 1

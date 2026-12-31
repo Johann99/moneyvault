@@ -275,78 +275,102 @@ def _extract_order_id(subject: str, body_multiline: str) -> Optional[str]:
     return None
 
 
-def _classify_doc_type(subject: str, body: str) -> str:
-    text = f"{subject} {body}".lower()
-    if any(
-        k in text
-        for k in (
-            "erstattung",
-            "rückzahlung",
-            "rueckzahlung",
-            "gutschrift",
-            "refund",
-            "reimbursement",
-            "credited back",
-        )
-    ):
+_REFUND_KEYWORDS = (
+    "erstattung",
+    "rückzahlung",
+    "rueckzahlung",
+    "gutschrift",
+    "refund",
+    "reimbursement",
+    "credited back",
+    "zurückgenommen",
+    "zurueckgenommen",
+    "widerruf",
+)
+_RETURN_KEYWORDS = (
+    "retoure",
+    "rücksendung",
+    "ruecksendung",
+    "return confirmation",
+    "return label",
+    "returned item",
+    "registered a return",
+    "processed your return",
+)
+_SUBSCRIPTION_KEYWORDS = (
+    "abonnement",
+    "mitgliedschaft",
+    "subscription",
+    "membership",
+    "kündigung",
+    "kuendigung",
+    "verlängerung",
+    "renewal",
+)
+_CONTRACT_KEYWORDS = ("vertrag", "versicherung", "tarif", "contract", "policy")
+_INVOICE_KEYWORDS = ("rechnung", "invoice", "faktura", "abrechnung")
+_ORDER_KEYWORDS = (
+    "bestellung",
+    "bestellbestätigung",
+    "bestelleingangsbestätigung",
+    "buchungsbestätigung",
+    "booking confirmation",
+    "versandbestätigung",
+    "order confirmation",
+    "your order",
+    "order #",
+    "has shipped",
+)
+_RECEIPT_KEYWORDS = (
+    "quittung",
+    "beleg",
+    "kassenbon",
+    "receipt",
+    "zahlungsbestätigung",
+    "zahlung erhalten",
+    "payment received",
+    "we received your payment",
+    "your payment to",
+)
+
+
+def _match_doc_type_text(text: str) -> Optional[str]:
+    if not text:
+        return None
+    if any(k in text for k in _REFUND_KEYWORDS):
         return "refund"
-    if any(
-        k in text
-        for k in (
-            "retoure",
-            "rücksendung",
-            "ruecksendung",
-            "return confirmation",
-            "return label",
-            "returned item",
-        )
-    ):
+    if any(k in text for k in _RETURN_KEYWORDS):
         return "return"
-    if any(
-        k in text
-        for k in (
-            "abonnement",
-            "mitgliedschaft",
-            "subscription",
-            "membership",
-            "kündigung",
-            "kuendigung",
-            "verlängerung",
-            "renewal",
-        )
-    ) or re.search(r"\babo\b", text):
+    if any(k in text for k in _SUBSCRIPTION_KEYWORDS) or re.search(r"\babo\b", text):
         return "subscription"
-    if any(k in text for k in ("vertrag", "versicherung", "tarif", "contract", "policy")):
+    if any(k in text for k in _CONTRACT_KEYWORDS):
         return "contract"
-    if any(k in text for k in ("rechnung", "invoice", "faktura", "abrechnung")):
+    if any(k in text for k in _INVOICE_KEYWORDS):
         return "invoice"
-    if any(
-        k in text
-        for k in (
-            "bestellung",
-            "bestellbestätigung",
-            "versandbestätigung",
-            "order confirmation",
-            "your order",
-            "order #",
-            "has shipped",
-        )
-    ):
+    if any(k in text for k in _ORDER_KEYWORDS):
         return "order"
-    if any(
-        k in text
-        for k in (
-            "quittung",
-            "beleg",
-            "kassenbon",
-            "receipt",
-            "zahlungsbestätigung",
-            "zahlung erhalten",
-            "payment received",
-        )
-    ):
+    if any(k in text for k in _RECEIPT_KEYWORDS):
         return "receipt"
-    return "other"
+    return None
+
+
+def _classify_doc_type(subject: str, body: str) -> str:
+    """Classifies document type, prioritizing subject cues over boilerplate legal/refund footers in body."""
+    subj_lower = (subject or "").lower()
+    body_lower = (body or "").lower()
+
+    # 1. Strong subject-level classification wins (prevents receipt footers like
+    #    "Erstattung beantragen" or "cancellation refund policy" from turning purchases into refunds).
+    subj_type = _match_doc_type_text(subj_lower)
+    if subj_type is not None:
+        return subj_type
+
+    # 2. Fall back to body text (checking top 1200 chars first to avoid legal footers at the bottom).
+    top_type = _match_doc_type_text(body_lower[:1200])
+    if top_type is not None:
+        return top_type
+    full_type = _match_doc_type_text(body_lower)
+    return full_type or "other"
 
 
 def _extract_sender_parts(sender: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -1160,7 +1184,7 @@ def match_receipt_context(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
     now = datetime.now(timezone.utc)
     chosen_links: Dict[Tuple[str, str], Tuple[str, str]] = {}
     used_contexts: Set[str] = set()
-    used_tx_doctype: Set[Tuple[str, str]] = set()
+    used_tx_doctype_domain: Set[Tuple[str, str, str]] = set()
 
     # Phase 1: Deterministic Order-ID / Invoice-ID matches in remittance_text
     for rc in receipts:
@@ -1199,10 +1223,10 @@ def match_receipt_context(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
             if (best_tx_key, rc["context_id"]) not in manual_pairs:
                 chosen_links[(best_tx_key, rc["context_id"])] = (reason, conf)
                 used_contexts.add(rc["context_id"])
-                used_tx_doctype.add((best_tx_key, rc["doc_type"]))
+                used_tx_doctype_domain.add((best_tx_key, rc["doc_type"], (rc["sender_domain"] or "").lower()))
 
     # Phase 2 & 3: Exact amount + currency + date window (+ merchant overlap OR unique candidate)
-    scored_candidates: List[Tuple[int, int, str, str, str, str, str]] = []
+    scored_candidates: List[Tuple[int, int, str, str, str, str, str, str]] = []
     for rc in receipts:
         if rc["context_id"] in used_contexts:
             continue
@@ -1213,6 +1237,7 @@ def match_receipt_context(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
         max_delta = 14 if is_refund else 7
         unique_min_delta = -2
         unique_max_delta = 10 if is_refund else 5
+        rc_domain = (rc["sender_domain"] or "").lower()
 
         merchant_hits = []
         amount_only_hits = []
@@ -1228,9 +1253,9 @@ def match_receipt_context(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
                 continue
             overlap = rc["tokens"] & tx["tokens"]
             if overlap:
-                merchant_hits.append((0, abs(delta), tx["tx_key"], rc["context_id"], rc["doc_type"], "amount_date_merchant", "high"))
+                merchant_hits.append((0, abs(delta), tx["tx_key"], rc["context_id"], rc["doc_type"], rc_domain, "amount_date_merchant", "high"))
             elif unique_min_delta <= delta <= unique_max_delta:
-                amount_only_hits.append((1, abs(delta), tx["tx_key"], rc["context_id"], rc["doc_type"], "amount_unique_window", "medium"))
+                amount_only_hits.append((1, abs(delta), tx["tx_key"], rc["context_id"], rc["doc_type"], rc_domain, "amount_unique_window", "medium"))
 
         if merchant_hits:
             scored_candidates.extend(merchant_hits)
@@ -1238,17 +1263,17 @@ def match_receipt_context(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
             scored_candidates.extend(amount_only_hits)
 
     scored_candidates.sort()
-    for _, _, tx_key, ctx_id, doc_type, reason, conf in scored_candidates:
+    for _, _, tx_key, ctx_id, doc_type, rc_domain, reason, conf in scored_candidates:
         if ctx_id in used_contexts:
             continue
-        if (tx_key, doc_type) in used_tx_doctype:
+        if (tx_key, doc_type, rc_domain) in used_tx_doctype_domain:
             continue
         if (tx_key, ctx_id) in manual_pairs:
             used_contexts.add(ctx_id)
             continue
         chosen_links[(tx_key, ctx_id)] = (reason, conf)
         used_contexts.add(ctx_id)
-        used_tx_doctype.add((tx_key, doc_type))
+        used_tx_doctype_domain.add((tx_key, doc_type, rc_domain))
 
     # Phase 4: Transitive 1:N chain expansion (order_id & Gmail thread_id)
     # If a transaction is linked to an order confirmation, also pull in sibling invoice/receipt

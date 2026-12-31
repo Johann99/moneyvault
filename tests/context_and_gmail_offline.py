@@ -276,6 +276,28 @@ def test_email_ingest_and_context_matching(base: Path, db_path: Path) -> None:
     assert "Ergonomische Maus & USB-C Hub" in parsed["items_summary"]
     assert "alert" not in (parsed["snippet"] or "")
 
+    # Regression check: purchase receipt with boilerplate refund/cancellation footer MUST NOT become 'refund'
+    parsed_footer = parse_email_record(
+        {
+            "message_id": "unit-footer-1",
+            "date": "2026-03-21",
+            "from": "TravelApp <receipts@travelapp.example>",
+            "subject": "Confirmed: Your trip, here is your receipt",
+            "body_text": "Total paid: 199.00 EUR\nCancellation policy: full refund if cancelled within 48h.",
+        }
+    )
+    assert parsed_footer["doc_type"] == "receipt"
+    parsed_booking = parse_email_record(
+        {
+            "message_id": "unit-footer-2",
+            "date": "2026-03-21",
+            "from": "AirLine <booking@airline.example>",
+            "subject": "Buchungsbestätigung AB12CD",
+            "body_text": "Gesamtbetrag: 149,50 €\nHinweis: Erstattung beantragen im Hilfecenter.",
+        }
+    )
+    assert parsed_booking["doc_type"] == "order"
+
     # 2. Local JSON + .eml directory ingestion
     email_dir = base / "emails"
     email_dir.mkdir()
