@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 from typing import Any, Dict, List, Optional
 
 from warehouse.ingest import WarehouseError, open_warehouse
@@ -73,14 +74,19 @@ def _clean_tags(tags: Any) -> Optional[List[str]]:
     return cleaned
 
 
+_NESTED_QUANTIFIER_RE = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]")
+
+
 def _write_private_json(path: Path, payload: Dict[str, Any]) -> None:
     os.umask(0o077)
     target = Path(path).expanduser()
     if target.is_symlink():
         raise WarehouseError(f"Refusing to write symlink: {target.name}")
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp_path = target.with_suffix(target.suffix + ".tmp")
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    if target.parent.is_symlink() or (os.name == "posix" and (target.parent.stat().st_mode & 0o077)):
+        raise WarehouseError(f"Private directory permissions must be 700: {target.parent.name}")
+    tmp_path = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
@@ -107,8 +113,13 @@ def _validate_rule_payload(
     if unknown_match:
         raise WarehouseError(f"Unsupported rule match keys: {', '.join(unknown_match)}")
     if match.get("regex"):
+        raw_rx = str(match["regex"])
+        if len(raw_rx) > 256:
+            raise WarehouseError(f"Regex in rule {clean_name!r} exceeds maximum length of 256 characters.")
+        if _NESTED_QUANTIFIER_RE.search(raw_rx):
+            raise WarehouseError(f"Regex in rule {clean_name!r} contains potentially unsafe nested quantifiers.")
         try:
-            re.compile(str(match["regex"]))
+            re.compile(raw_rx)
         except re.error as exc:
             raise WarehouseError(f"Invalid regex in rule {clean_name!r}: {exc}") from exc
 

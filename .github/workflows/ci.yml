@@ -69,3 +69,4 @@ jobs:
           python tests/llm_ecosystem_offline.py
           python tests/context_and_gmail_offline.py
           python tests/commit_msg_offline.py
+          python tests/security_audit_offline.py

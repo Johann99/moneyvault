@@ -112,15 +112,26 @@ def dispatch_alerts(
 
     if channel == "desktop":
         sys_name = platform.system()
+        clean_msg = " ".join(summary.splitlines()).strip()[:300]
         if sys_name == "Darwin":
-            safe = summary.replace("\\", "\\\\").replace('"', "'")[:300]
+            # Nachricht per argv übergeben, niemals direkt in AppleScript-Code interpolieren
             subprocess.run(
-                ["osascript", "-e", f'display notification "{safe}" with title "MoneyVault"'],
+                [
+                    "osascript",
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    'display notification (item 1 of argv) with title "MoneyVault"',
+                    "-e",
+                    "end run",
+                    "--",
+                    clean_msg,
+                ],
                 check=False,
             )
             return {"channel": "desktop", "sent": True}
         if sys_name == "Linux":
-            subprocess.run(["notify-send", "MoneyVault", summary[:300]], check=False)
+            subprocess.run(["notify-send", "--", "MoneyVault", clean_msg], check=False)
             return {"channel": "desktop", "sent": True}
         raise NotifyError(f"Desktop-Benachrichtigungen werden auf {sys_name} nicht unterstützt.")
 

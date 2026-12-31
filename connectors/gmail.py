@@ -26,7 +26,9 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from urllib.parse import quote, urlsplit
 
 import duckdb
 
@@ -547,6 +549,17 @@ def _safe_filename_component(value: str, fallback: str = "receipt", max_len: int
     return cleaned[:max_len]
 
 
+def _sanitize_https_url(raw_url: Any) -> Optional[str]:
+    """Allows only clean https:// URLs without whitespace/control characters (blocks javascript:/formulas)."""
+    text = str(raw_url or "").strip()
+    if not text or any(ch.isspace() or ord(ch) < 32 for ch in text):
+        return None
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return None
+    return text
+
+
 def _normalize_attachment_item(att: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not isinstance(att, dict):
         return None
@@ -587,7 +600,7 @@ def _normalize_attachment_item(att: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "extracted_text": extracted_text,
         "local_path": str(att.get("local_path") or "").strip() or None,
         "gdrive_file_id": str(att.get("gdrive_file_id") or "").strip() or None,
-        "gdrive_url": str(att.get("gdrive_url") or "").strip() or None,
+        "gdrive_url": _sanitize_https_url(att.get("gdrive_url")),
     }
 
 
@@ -605,6 +618,8 @@ def _archive_attachment_locally(
     if root.is_symlink():
         raise WarehouseError(f"Receipts directory must not be a symlink: {root.name}")
     year_dir = root / (event_date.strftime("%Y") if event_date else "undated")
+    if year_dir.is_symlink():
+        raise WarehouseError(f"Receipts year directory must not be a symlink: {year_dir.name}")
     year_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     if os.name == "posix":
         os.chmod(root, 0o700)
@@ -618,11 +633,17 @@ def _archive_attachment_locally(
     if target.is_symlink():
         raise WarehouseError(f"Refusing to overwrite symlink receipt file: {target.name}")
     if not target.exists():
-        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data_bytes)
-        if os.name == "posix":
-            os.chmod(target, 0o600)
+        tmp_path = year_dir / f".{target.name}.{secrets.token_hex(8)}.tmp"
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data_bytes)
+            if os.name == "posix":
+                os.chmod(tmp_path, 0o600)
+            tmp_path.replace(target)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return str(target)
 
 
@@ -692,9 +713,9 @@ def parse_email_record(record: Dict[str, Any], provider: str = "Gmail") -> Dict[
         message_id = "synth-" + hashlib.sha256(fallback_basis.encode("utf-8")).hexdigest()[:24]
     thread_id = str(record.get("thread_id") or record.get("threadId") or "").strip() or None
 
-    gmail_link = str(record.get("gmail_link") or "").strip() or None
+    gmail_link = _sanitize_https_url(record.get("gmail_link"))
     if gmail_link is None and provider.lower() == "gmail" and not is_synth_id:
-        gmail_link = f"https://mail.google.com/mail/u/0/#all/{message_id}"
+        gmail_link = f"https://mail.google.com/mail/u/0/#all/{quote(message_id, safe='')}"
 
     context_id = hashlib.sha256(f"{provider}|{message_id}".encode("utf-8")).hexdigest()
     hash_basis = json.dumps(
@@ -1461,15 +1482,18 @@ def _write_private_json(path: Path, content: str) -> None:
     if path.is_symlink():
         raise WarehouseError(f"Token path must not be a symlink: {path.name}")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    if path.parent.is_symlink():
+        raise WarehouseError(f"Token directory must not be a symlink: {path.parent.name}")
+    tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
-    os.chmod(tmp_path, 0o600)
+    if os.name == "posix":
+        os.chmod(tmp_path, 0o600)
     tmp_path.replace(path)
 
 

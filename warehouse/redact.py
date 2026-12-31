@@ -26,6 +26,8 @@ ALWAYS_MASK_COLUMNS = {
     "sender_email",
     "local_path",
     "context_receipt_paths",
+    "annotations_file",
+    "rules_file",
 }
 ACCOUNT_KEY_COLUMNS = {"account_key"}
 STRICT_NAME_COLUMNS = {
@@ -60,6 +62,11 @@ STRICT_TEXT_COLUMNS = {
     "gdrive_links",
     "context_gdrive_links",
     "latest_gdrive_link",
+    "payload_json",
+    "raw_json",
+    "index_json",
+    "sender",
+    "body_text",
 }
 
 

@@ -302,7 +302,10 @@ def _render_prompt(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
             "state the fx_disclosure if reference FX rates were used."
         )
     elif name == "refund-check":
-        days = arguments.get("days") or "60"
+        try:
+            days = max(1, min(int(arguments.get("days") or 60), 3650))
+        except (TypeError, ValueError):
+            days = 60
         text = (
             f"Use run_sql on analytics.booked_transactions for the last {days} days (excluding internal "
             "transfers, PayPal funding legs, depot transfers, and credit card settlements) to list online "
@@ -317,7 +320,10 @@ def _render_prompt(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
             "and original_amount against booked signed_amount, and summarize total foreign-currency spend."
         )
     elif name == "resolve-merchants":
-        limit = arguments.get("limit") or "30"
+        try:
+            limit = max(1, min(int(arguments.get("limit") or 30), 200))
+        except (TypeError, ValueError):
+            limit = 30
         text = (
             f"Use run_sql to query `SELECT * FROM analytics.unmapped_merchants LIMIT {limit}`. "
             "For each cryptic legal or franchisee counterparty name (for example local grocery franchisees, "
@@ -354,7 +360,7 @@ def _call_tool(
         eff_ann = annotations_path or (db_dir / "annotations.json")
         try:
             if name == "annotate_transaction":
-                return save_transaction_annotation(
+                res = save_transaction_annotation(
                     db_path=db_path,
                     annotations_path=eff_ann,
                     tx_key=arguments.get("tx_key"),
@@ -365,15 +371,23 @@ def _call_tool(
                     is_tax_relevant=arguments.get("is_tax_relevant"),
                     rules_path=eff_rules,
                 )
-            return upsert_merchant_rule(
-                db_path=db_path,
-                rules_path=eff_rules,
-                name=arguments.get("name"),
-                match=arguments.get("match"),
-                set_values=arguments.get("set"),
-                continue_matching=bool(arguments.get("continue_matching", False)),
-                annotations_path=eff_ann,
-            )
+            else:
+                res = upsert_merchant_rule(
+                    db_path=db_path,
+                    rules_path=eff_rules,
+                    name=arguments.get("name"),
+                    match=arguments.get("match"),
+                    set_values=arguments.get("set"),
+                    continue_matching=bool(arguments.get("continue_matching", False)),
+                    annotations_path=eff_ann,
+                )
+            if redact_mode:
+                if "annotations_file" in res:
+                    res["annotations_file"] = Path(res["annotations_file"]).name
+                if "rules_file" in res:
+                    res["rules_file"] = Path(res["rules_file"]).name
+                res["redaction_mode"] = redact_mode
+            return res
         except WarehouseError as exc:
             raise QueryError(str(exc)) from None
 

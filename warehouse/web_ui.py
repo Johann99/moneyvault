@@ -226,6 +226,16 @@ def make_handler(state: LocalFinanceUIState):
             port = self.server.server_port
             return host in (f"127.0.0.1:{port}", f"localhost:{port}")
 
+        def _valid_origin(self) -> bool:
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            port = self.server.server_port
+            if origin and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+                return False
+            fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if fetch_site and fetch_site not in ("same-origin", "none"):
+                return False
+            return True
+
         def _valid_token(self, query_token: str = "") -> bool:
             header_token = self.headers.get("X-PF-Token") or ""
             return secrets.compare_digest(header_token, state.token) or secrets.compare_digest(
@@ -309,7 +319,7 @@ def make_handler(state: LocalFinanceUIState):
                 return self._send_json(400, {"error": str(exc)})
 
         def do_POST(self):
-            if not self._valid_host() or not self._valid_token():
+            if not self._valid_host() or not self._valid_origin() or not self._valid_token():
                 return self._send_json(403, {"error": "Access denied."})
             parsed = urlsplit(self.path)
             try:
@@ -348,6 +358,8 @@ def make_handler(state: LocalFinanceUIState):
                     if not csv_raw:
                         raise SetupError("Please enter a local path to your Trade Republic CSV file.")
                     csv_path = Path(csv_raw).expanduser()
+                    if csv_path.is_symlink():
+                        raise SetupError("CSV file must not be a symlink.")
                     if not csv_path.is_file():
                         raise SetupError("CSV file not found.")
                     con = open_warehouse(str(state.db_path))

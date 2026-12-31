@@ -12,6 +12,8 @@ Authentication options (outside Git, chmod 600):
 import contextlib
 import os
 from pathlib import Path
+import re
+import secrets
 import socket
 from typing import Any, Dict, Optional, Tuple
 
@@ -19,6 +21,7 @@ from warehouse.ingest import WarehouseError
 
 GDRIVE_FILE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 DEFAULT_GDRIVE_TIMEOUT = 30
+VALID_DRIVE_FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 @contextlib.contextmanager
@@ -102,12 +105,19 @@ def _build_drive_service(credentials_path: Path, token_path: Optional[Path] = No
                 )
                 creds = flow.run_local_server(port=0)
             token_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            tmp_path = token_path.with_suffix(token_path.suffix + ".tmp")
-            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(creds.to_json())
-            os.chmod(tmp_path, 0o600)
-            tmp_path.replace(token_path)
+            if token_path.parent.is_symlink():
+                raise WarehouseError(f"Token directory must not be a symlink: {token_path.parent.name}")
+            tmp_path = token_path.with_name(f".{token_path.name}.{secrets.token_hex(8)}.tmp")
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(creds.to_json())
+                if os.name == "posix":
+                    os.chmod(tmp_path, 0o600)
+                tmp_path.replace(token_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
 
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
@@ -124,8 +134,8 @@ class GoogleDriveReceiptArchiver:
         drive_service: Any = None,
     ):
         cleaned_id = (root_folder_id or "").strip()
-        if not cleaned_id:
-            raise WarehouseError("Google Drive root_folder_id must not be empty.")
+        if not cleaned_id or not VALID_DRIVE_FOLDER_ID_RE.fullmatch(cleaned_id):
+            raise WarehouseError("Google Drive root_folder_id must be a valid alphanumeric/dash/underscore ID.")
         self.root_folder_id = cleaned_id
         self.credentials_path = Path(credentials_path).expanduser() if credentials_path else None
         self.token_path = Path(token_path).expanduser() if token_path else None

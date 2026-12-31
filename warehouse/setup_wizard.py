@@ -5,9 +5,12 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
+import shlex
 from typing import Any, Dict, List, Optional
 from uuid import UUID
+from xml.sax.saxutils import escape as xml_escape
 
 from dotenv import dotenv_values
 
@@ -108,6 +111,8 @@ def save_env_config(repo_root: Path, app_id: str, key_path: str, fix_key_perms: 
     if not clean_key or "\n" in clean_key or "\r" in clean_key:
         raise SetupError("Invalid PEM key file path.")
     resolved_key = Path(clean_key).expanduser()
+    if resolved_key.is_symlink():
+        raise SetupError("PEM key path must not be a symlink.")
     if _is_inside(resolved_key, repo_root):
         raise SetupError("The private RSA key must be stored outside this Git repository (e.g. ~/.config/moneyvault/).")
     if not resolved_key.is_file():
@@ -119,6 +124,8 @@ def save_env_config(repo_root: Path, app_id: str, key_path: str, fix_key_perms: 
             raise SetupError("PEM key file requires permissions 600.")
 
     env_path = repo_root / ".env"
+    if env_path.is_symlink():
+        raise SetupError("Refusing to overwrite symlink .env file.")
     os.umask(0o077)
     tmp = env_path.with_name(f".env.{secrets.token_hex(8)}.tmp")
     body = f"ENABLE_BANKING_APP_ID={normalized_app}\nENABLE_BANKING_KEY_PATH={clean_key}\n"
@@ -186,6 +193,9 @@ def mcp_config_snippet(repo_root: Path, db_path: Path) -> Dict[str, Any]:
     }
 
 
+VALID_SPREADSHEET_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
 def generate_automation_snippets(
     repo_root: Path,
     base_dir: Path,
@@ -197,9 +207,12 @@ def generate_automation_snippets(
     cfg_dir = str(base_dir.resolve())
     cmd = ".venv/bin/python scripts/sync.py"
     if spreadsheet_id and spreadsheet_id.strip():
+        clean_sid = spreadsheet_id.strip()
+        if not VALID_SPREADSHEET_ID_RE.fullmatch(clean_sid):
+            raise SetupError("Invalid Google Spreadsheet ID format.")
         flag = " --full" if full_export else ""
         cmd += (
-            f' && .venv/bin/python scripts/export.py --spreadsheet-id "{spreadsheet_id.strip()}"'
+            f" && .venv/bin/python scripts/export.py --spreadsheet-id {shlex.quote(clean_sid)}"
             f" --yes-cloud-export{flag}"
         )
 
@@ -210,7 +223,7 @@ def generate_automation_snippets(
         "[Service]\n"
         "Type=oneshot\n"
         f"WorkingDirectory={repo}\n"
-        f"ExecStart=/bin/sh -c '{cmd}'\n\n"
+        f"ExecStart=/bin/sh -c {shlex.quote(cmd)}\n\n"
         "# 2) ~/.config/systemd/user/moneyvault-sync.timer\n"
         "[Unit]\n"
         "Description=Daily MoneyVault Sync\n\n"
@@ -230,17 +243,18 @@ def generate_automation_snippets(
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
         '<plist version="1.0"><dict>\n'
         "  <key>Label</key><string>com.moneyvault.sync</string>\n"
-        f"  <key>WorkingDirectory</key><string>{repo}</string>\n"
-        f"  <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{cmd}</string></array>\n"
+        f"  <key>WorkingDirectory</key><string>{xml_escape(repo)}</string>\n"
+        f"  <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{xml_escape(cmd)}</string></array>\n"
         "  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>8</integer><key>Minute</key><integer>15</integer></dict>\n"
-        f"  <key>StandardOutPath</key><string>{cfg_dir}/sync.log</string>\n"
-        f"  <key>StandardErrorPath</key><string>{cfg_dir}/sync.err.log</string>\n"
+        f"  <key>StandardOutPath</key><string>{xml_escape(cfg_dir)}/sync.log</string>\n"
+        f"  <key>StandardErrorPath</key><string>{xml_escape(cfg_dir)}/sync.err.log</string>\n"
         "</dict></plist>\n\n"
         "# Load:\n"
         "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.moneyvault.sync.plist"
     )
 
-    wsl_cmd = f'wsl.exe -e bash -lc "cd {repo} && {cmd}"'
+    wsl_inner = f"cd {shlex.quote(repo)} && {cmd}"
+    wsl_cmd = f"wsl.exe -e bash -lc {shlex.quote(wsl_inner)}"
 
     return {
         "detected_os": platform.system().lower(),
