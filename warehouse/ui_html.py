@@ -132,7 +132,9 @@ UI_HTML = r"""<!doctype html>
   }
   .row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
   .row > * { flex: 1 1 180px; }
-  button.btn {
+  button.btn, a.btn {
+    display: inline-block;
+    text-decoration: none;
     border: 1px solid var(--primary);
     background: var(--primary);
     color: #fff;
@@ -142,7 +144,8 @@ UI_HTML = r"""<!doctype html>
     font-weight: 600;
     cursor: pointer;
   }
-  button.btn:hover { background: var(--primary-hover); }
+  button.btn:hover, a.btn:hover { background: var(--primary-hover); }
+  button.btn:disabled { opacity: 0.6; cursor: wait; }
   button.btn.secondary {
     background: #fff;
     color: var(--text);
@@ -152,10 +155,15 @@ UI_HTML = r"""<!doctype html>
   button.btn.small { padding: 6px 11px; font-size: 13px; }
   .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
   .banner {
+    position: sticky;
+    top: 12px;
+    z-index: 50;
     padding: 12px 14px;
     border-radius: 10px;
     margin-bottom: 16px;
     font-size: 14px;
+    font-weight: 500;
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.10);
     display: none;
   }
   .banner.show { display: block; }
@@ -337,9 +345,7 @@ UI_HTML = r"""<!doctype html>
         <h3 style="margin-top:0;">Complete authorization for <span id="auth-bank-label"></span></h3>
         <p class="hint" id="auth-domain-info" style="margin-bottom:10px;"></p>
         <div class="actions" style="margin-top:0; margin-bottom:12px;">
-          <a id="auth-open-link" href="#" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">
-            <button class="btn" type="button">1. Open bank login in browser ↗</button>
-          </a>
+          <a id="auth-open-link" class="btn" href="#" target="_blank" rel="noopener noreferrer">1. Open bank login in browser ↗</a>
         </div>
         <div class="row">
           <div>
@@ -352,9 +358,10 @@ UI_HTML = r"""<!doctype html>
           </div>
         </div>
         <div class="actions">
-          <button class="btn" onclick="completeBankAuth()">3. Finish &amp; fetch transactions</button>
+          <button id="auth-complete-btn" class="btn" onclick="completeBankAuth()">3. Finish &amp; fetch transactions</button>
           <button class="btn secondary" onclick="closeAuthBox()">Cancel</button>
         </div>
+        <p id="auth-progress-note" class="hint" style="margin-top:10px; margin-bottom:0; display:none;"></p>
       </div>
 
       <div class="actions">
@@ -549,6 +556,7 @@ let editableBanks = [];
 let autoSnippets = {};
 let activeAutoTab = "linux_systemd";
 let pendingAuthBank = null;
+let authInFlight = false;
 
 function showBanner(text, kind) {
   const el = document.getElementById("banner");
@@ -842,14 +850,36 @@ async function startBankAuth(bank) {
 
 function closeAuthBox() {
   pendingAuthBank = null;
+  authInFlight = false;
   document.getElementById("auth-callback-url").value = "";
+  const btn = document.getElementById("auth-complete-btn");
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = "3. Finish & fetch transactions";
+  }
+  const note = document.getElementById("auth-progress-note");
+  if (note) {
+    note.style.display = "none";
+    note.textContent = "";
+  }
   document.getElementById("auth-box").classList.remove("show");
 }
 
 async function completeBankAuth() {
-  if (!pendingAuthBank) return;
+  if (!pendingAuthBank || authInFlight) return;
+  authInFlight = true;
+  const btn = document.getElementById("auth-complete-btn");
+  const note = document.getElementById("auth-progress-note");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Connecting & fetching accounts...";
+  }
+  if (note) {
+    note.textContent = "Please wait 15–30 seconds while your bank accounts and transactions are fetched and matched locally.";
+    note.style.display = "block";
+  }
   try {
-    showBanner("Finalizing authorization and fetching transactions...", "warn");
+    showBanner("Finalizing authorization and fetching transactions for " + pendingAuthBank + " (this takes ~15–30s)...", "warn");
     const res = await api("/api/bank/auth-complete", "POST", {
       bank: pendingAuthBank,
       callback_url: document.getElementById("auth-callback-url").value,
@@ -862,7 +892,17 @@ async function completeBankAuth() {
       "ok"
     );
     await refreshStatus();
-  } catch (e) { showBanner(e.message, "err"); }
+  } catch (e) {
+    authInFlight = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "3. Finish & fetch transactions";
+    }
+    if (note) {
+      note.style.display = "none";
+    }
+    showBanner(e.message, "err");
+  }
 }
 
 async function runLocalIngest() {
