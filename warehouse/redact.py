@@ -51,6 +51,7 @@ STRICT_TEXT_COLUMNS = {
     "context_attachment_names",
     "attachment_names",
     "extracted_text_snippet",
+    "pdf_text_snippet",
     "latest_context_summary",
     "gmail_link",
     "context_gmail_link",

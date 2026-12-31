@@ -1105,6 +1105,8 @@ def match_receipt_context(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
         """
         SELECT
             context_id,
+            provider,
+            thread_id,
             event_date,
             doc_type,
             merchant_hint,
@@ -1119,6 +1121,8 @@ def match_receipt_context(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
     ).fetchall()
     rc_cols = (
         "context_id",
+        "provider",
+        "thread_id",
         "event_date",
         "doc_type",
         "merchant_hint",
@@ -1245,6 +1249,70 @@ def match_receipt_context(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
         chosen_links[(tx_key, ctx_id)] = (reason, conf)
         used_contexts.add(ctx_id)
         used_tx_doctype.add((tx_key, doc_type))
+
+    # Phase 4: Transitive 1:N chain expansion (order_id & Gmail thread_id)
+    # If a transaction is linked to an order confirmation, also pull in sibling invoice/receipt
+    # emails sharing the same order_id or (provider, thread_id, sender_domain) even when the
+    # sibling email omits the amount in its text.
+    tx_by_key = {tx["tx_key"]: tx for tx in txs}
+    rc_by_id = {rc["context_id"]: rc for rc in receipts}
+    order_to_txs: Dict[str, List[str]] = {}
+    thread_to_txs: Dict[Tuple[str, str, str], List[str]] = {}
+
+    for tx_key, ctx_id in list(chosen_links.keys()) + list(manual_pairs):
+        rc = rc_by_id.get(ctx_id)
+        if rc is None or tx_key not in tx_by_key:
+            continue
+        oid = (rc["order_id"] or "").strip().lower()
+        if len(oid) >= 6:
+            order_to_txs.setdefault(oid, [])
+            if tx_key not in order_to_txs[oid]:
+                order_to_txs[oid].append(tx_key)
+        tid = (rc["thread_id"] or "").strip()
+        dom = (rc["sender_domain"] or "").strip().lower()
+        if tid and dom:
+            tkey = (rc["provider"], tid, dom)
+            thread_to_txs.setdefault(tkey, [])
+            if tx_key not in thread_to_txs[tkey]:
+                thread_to_txs[tkey].append(tx_key)
+
+    for rc in receipts:
+        if rc["context_id"] in used_contexts:
+            continue
+        oid = (rc["order_id"] or "").strip().lower()
+        linked_via_chain = False
+        if len(oid) >= 6 and oid in order_to_txs:
+            for tx_key in order_to_txs[oid]:
+                tx = tx_by_key[tx_key]
+                if not _direction_matches(rc["doc_type"], tx["direction"]):
+                    continue
+                if rc["event_date"] is not None and tx["effective_date"] is not None:
+                    delta = (tx["effective_date"] - rc["event_date"]).days
+                    if delta < -14 or delta > 30:
+                        continue
+                if (tx_key, rc["context_id"]) not in manual_pairs:
+                    chosen_links[(tx_key, rc["context_id"])] = ("order_id_chain", "high")
+                    used_contexts.add(rc["context_id"])
+                    linked_via_chain = True
+                    break
+        if linked_via_chain:
+            continue
+        tid = (rc["thread_id"] or "").strip()
+        dom = (rc["sender_domain"] or "").strip().lower()
+        tkey = (rc["provider"], tid, dom)
+        if tid and dom and tkey in thread_to_txs:
+            # Only chain via thread_id when the thread maps cleanly to a single transaction
+            if len(thread_to_txs[tkey]) == 1:
+                tx_key = thread_to_txs[tkey][0]
+                tx = tx_by_key[tx_key]
+                if _direction_matches(rc["doc_type"], tx["direction"]):
+                    within_window = True
+                    if rc["event_date"] is not None and tx["effective_date"] is not None:
+                        delta = (tx["effective_date"] - rc["event_date"]).days
+                        within_window = -7 <= delta <= 30
+                    if within_window and (tx_key, rc["context_id"]) not in manual_pairs:
+                        chosen_links[(tx_key, rc["context_id"])] = ("thread_chain", "medium")
+                        used_contexts.add(rc["context_id"])
 
     con.begin()
     try:

@@ -94,11 +94,15 @@ Uploads are **100% idempotent** (deduplicated by `sha256` both in DuckDB and via
 
 1. **`raw.email_messages`**: Stores raw message metadata and JSON payload with provenance.
 2. **`normalized.receipt_context` & `normalized.receipt_attachments`**: Deterministically extracts `event_date`, `sender_name`, `sender_email`, `sender_domain`, `doc_type` (`order`, `invoice`, `refund`, `return`, `subscription`, `contract`, `receipt`, `other`), `merchant_hint`, `amount`, `currency`, `order_id`, `items_summary`, `gmail_link`, and PDF/image attachment metadata (`filename`, `sha256`, `local_path`, `gdrive_file_id`, `gdrive_url`, `extracted_text_snippet`).
-3. **`normalized.transaction_context_links`**: Non-destructively links receipts to booked bank transactions (`created_by = 'auto_context_matcher'`, preserving any manual links):
+3. **`normalized.transaction_context_links`**: Non-destructively links 1:N receipts to booked bank transactions (`created_by = 'auto_context_matcher'`, preserving any manual links):
    - **High confidence (`order_id_and_amount` / `order_id_in_remittance`)**: Order or invoice ID appears in the transaction's `remittance_text` within `-5..+21` days.
    - **High confidence (`amount_date_merchant`)**: Exact amount + currency + direction (`DBIT` for orders/invoices, `CRDT` for refunds/returns) within date window + merchant/domain token overlap.
    - **Medium confidence (`amount_unique_window`)**: Exact amount + currency + direction within a tight date window when there is strictly **one** candidate transaction (helpful when bank statements show a legal franchisee name instead of the brand name).
-4. **`analytics.booked_transactions` & `analytics.recurring_payments`**: Exposes aggregated `context_count`, `context_doc_type`, `context_merchant`, `context_order_id`, `context_confidence`, `context_summary`, `context_attachment_names`, `context_gmail_link`, and `context_gdrive_links` without duplicating transaction rows — and carries the latest contract/invoice context + links onto recurring utility/subscription payments!
+   - **1:N chain expansion (`order_id_chain` / `thread_chain`)**: Once a transaction links to one email (e.g. an order confirmation), sibling emails sharing the same `order_id` or Gmail `thread_id` (e.g. a follow-up PDF invoice email that omits the amount in its body) are linked automatically too!
+4. **`analytics.booked_transactions`, `analytics.transaction_context_details` & `analytics.recurring_payments`**:
+   - `booked_transactions` keeps strictly 1 row per bank booking while prioritizing high-value document types (`invoice > contract > order > refund > return > subscription > receipt`) for primary fields and aggregating all N summaries/PDFs/links.
+   - `transaction_context_details` provides 1 row per `(tx_key, email)` including PDF text snippets (`pdf_text_snippet`) for deep LLM inspection.
+   - `recurring_payments` carries the latest contract/invoice context + links onto recurring utility/subscription payments!
 5. **`analytics.unmatched_receipts`**: Lists receipts not yet linked to a bank booking (incl. attachments & Drive/Gmail links) — ideal for catching missing refunds (`doc_type IN ('refund', 'return')`).
 
 ```sh

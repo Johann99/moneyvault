@@ -939,6 +939,69 @@ def test_pdf_gdrive_and_annotation_writeback(base: Path, db_path: Path) -> None:
     assert cloud_csv["context_gmail_link"] == "https://mail.google.com/mail/u/0/#all/gmail-pdf-1"
     assert cloud_csv["context_gdrive_links"] == "https://drive.google.com/file/d/drv-file-1/view"
 
+    # 4. 1:N chain expansion (order_id_chain & thread_chain), doc_type priority & transaction_context_details
+    con = open_warehouse(str(db_path))
+    try:
+        chain_records = [
+            # Follow-up invoice for TX-AMZ-1 sharing order_id WITHOUT amount in text -> order_id_chain
+            {
+                "message_id": "m-amz-chain-contract",
+                "thread_id": "thr-amz-99",
+                "date": "2026-03-16",
+                "from": "Amazon.de <garantie@amazon.de>",
+                "subject": "Vertrag / Garantiebestätigung zu 304-1234567-8901234",
+                "body_text": "Garantievertrag für Bestellung 304-1234567-8901234 (ohne Betrag im Text).",
+            },
+            # Follow-up thread reply for TX-CLOUD-1 sharing thread_id='thr-pdf-1' & same domain WITHOUT amount -> thread_chain
+            {
+                "message_id": "gmail-pdf-followup",
+                "thread_id": "thr-pdf-1",
+                "date": "2026-03-19",
+                "from": "CloudHost <billing@cloudhost.example>",
+                "subject": "Re: Ihre Rechnung 03/2026 - Zahlungsbestätigung",
+                "body_text": "Vielen Dank, Ihre Zahlung ist eingegangen.",
+            },
+        ]
+        ingest_email_records(con, chain_records, provider="Gmail", source_ref="chain_test")
+        m_chain = match_receipt_context(con)
+        assert m_chain["by_reason"].get("thread_chain") == 1
+
+        # TX-CLOUD-1 now has 2 linked emails (invoice + receipt); invoice MUST win primary context_doc_type!
+        cloud_pri = con.execute(
+            """
+            SELECT context_count, context_doc_type, context_gmail_link
+            FROM analytics.booked_transactions
+            WHERE entry_reference = 'TX-CLOUD-1'
+            """
+        ).fetchone()
+        assert cloud_pri[0] >= 2
+        assert cloud_pri[1] == "invoice"
+        assert cloud_pri[2] == "https://mail.google.com/mail/u/0/#all/gmail-pdf-1"
+
+        # analytics.transaction_context_details lists all N linked emails individually with pdf_text_snippet
+        det_rows = con.execute(
+            """
+            SELECT doc_type, match_reason, attachment_names, pdf_text_snippet
+            FROM analytics.transaction_context_details
+            WHERE tx_key = ?
+            """,
+            [cloud_tx_key],
+        ).fetchall()
+        assert len(det_rows) >= 2
+        assert det_rows[0][0] == "invoice"  # sorted invoice first
+        assert any(r[1] == "thread_chain" for r in det_rows)
+        assert any("CLD-2026-03" in (r[3] or "") for r in det_rows)
+
+        # Strict redaction strips pdf_text_snippet
+        red_det = run_readonly_sql(
+            con,
+            "SELECT pdf_text_snippet FROM analytics.transaction_context_details WHERE pdf_text_snippet IS NOT NULL",
+            redact_mode="strict",
+        )
+        assert red_det["rows"][0]["pdf_text_snippet"] == "[REDACTED]"
+    finally:
+        con.close()
+
 
 def main() -> None:
     os.umask(0o077)

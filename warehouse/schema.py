@@ -420,6 +420,16 @@ VIEW_STATEMENTS = [
                 PARTITION BY l.tx_key
                 ORDER BY
                     CASE l.confidence WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
+                    CASE rc.doc_type
+                        WHEN 'invoice' THEN 0
+                        WHEN 'contract' THEN 1
+                        WHEN 'order' THEN 2
+                        WHEN 'refund' THEN 3
+                        WHEN 'return' THEN 4
+                        WHEN 'subscription' THEN 5
+                        WHEN 'receipt' THEN 6
+                        ELSE 7
+                    END ASC,
                     rc.event_date DESC NULLS LAST,
                     rc.context_id ASC
             ) AS rn
@@ -981,6 +991,62 @@ VIEW_STATEMENTS = [
         WHERE l.context_id = rc.context_id
     )
     ORDER BY rc.event_date DESC NULLS LAST, rc.context_id
+    """,
+    """
+    CREATE OR REPLACE VIEW analytics.transaction_context_details AS
+    WITH att AS (
+        SELECT
+            context_id,
+            STRING_AGG(DISTINCT filename, ', ' ORDER BY filename) AS attachment_names,
+            STRING_AGG(DISTINCT gdrive_url, ' | ' ORDER BY gdrive_url) FILTER (WHERE gdrive_url IS NOT NULL) AS gdrive_links,
+            STRING_AGG(DISTINCT extracted_text_snippet, ' | ' ORDER BY extracted_text_snippet) FILTER (WHERE extracted_text_snippet IS NOT NULL) AS pdf_text_snippet
+        FROM normalized.receipt_attachments
+        GROUP BY context_id
+    )
+    SELECT
+        t.tx_key,
+        t.effective_date,
+        t.provider,
+        COALESCE(NULLIF(TRIM(ann.merchant_alias), ''), t.counterparty_name) AS display_merchant,
+        t.signed_amount,
+        t.currency,
+        rc.context_id,
+        rc.provider AS email_provider,
+        rc.event_date,
+        rc.doc_type,
+        rc.merchant_hint,
+        rc.sender_name,
+        rc.sender_domain,
+        rc.subject,
+        rc.order_id,
+        rc.items_summary,
+        rc.snippet,
+        rc.gmail_link,
+        l.match_reason,
+        l.confidence,
+        att.attachment_names,
+        att.gdrive_links,
+        att.pdf_text_snippet
+    FROM normalized.transaction_context_links l
+    JOIN normalized.transactions t ON t.tx_key = l.tx_key
+    JOIN normalized.receipt_context rc ON rc.context_id = l.context_id
+    LEFT JOIN normalized.transaction_annotations ann ON ann.tx_key = t.tx_key
+    LEFT JOIN att ON att.context_id = rc.context_id
+    WHERE t.status = 'BOOK'
+    ORDER BY
+        t.effective_date DESC NULLS LAST,
+        t.tx_key,
+        CASE rc.doc_type
+            WHEN 'invoice' THEN 0
+            WHEN 'contract' THEN 1
+            WHEN 'order' THEN 2
+            WHEN 'refund' THEN 3
+            WHEN 'return' THEN 4
+            WHEN 'subscription' THEN 5
+            WHEN 'receipt' THEN 6
+            ELSE 7
+        END ASC,
+        rc.event_date DESC NULLS LAST
     """,
     """
     CREATE OR REPLACE VIEW analytics.spending_by_category AS
