@@ -26,6 +26,7 @@ from connectors.gmail import (  # noqa: E402
     ingest_email_records,
     match_receipt_context,
 )
+from connectors.imap_mail import fetch_imap_messages  # noqa: E402
 from warehouse.config import default_base_dir  # noqa: E402
 from warehouse.ingest import WarehouseError, open_warehouse  # noqa: E402
 
@@ -48,7 +49,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     mode.add_argument(
         "--live",
         action="store_true",
-        help="Explicit opt-in: fetch finance-filtered emails from Gmail API (read-only)",
+        help="Explicit opt-in: fetch finance-filtered emails via Gmail OAuth API (read-only)",
+    )
+    mode.add_argument(
+        "--imap",
+        action="store_true",
+        help="Explicit opt-in: fetch finance-filtered emails via read-only TLS IMAP (Gmail, iCloud, GMX, Web.de, Posteo, ...)",
     )
     mode.add_argument(
         "--match-only",
@@ -57,7 +63,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--provider",
-        help="Optional provider label for --file imports (default: EmailFile)",
+        help="Optional provider label for --file/--imap imports",
+    )
+    parser.add_argument(
+        "--imap-host",
+        default="imap.gmail.com",
+        help="IMAP server hostname for --imap (default: imap.gmail.com)",
+    )
+    parser.add_argument(
+        "--imap-port",
+        type=int,
+        default=993,
+        help="IMAP TLS port for --imap (default: 993)",
+    )
+    parser.add_argument(
+        "--imap-folder",
+        default="auto",
+        help="IMAP folder for --imap (default: auto detects All Mail / INBOX)",
+    )
+    parser.add_argument(
+        "--imap-env",
+        type=Path,
+        default=base / "imap.env",
+        help="Path to mode-0600 env file with IMAP_USER & IMAP_PASSWORD (default: ~/.config/moneyvault/imap.env)",
     )
     parser.add_argument(
         "--credentials",
@@ -160,6 +188,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                 con,
                 args.file,
                 provider=args.provider or "EmailFile",
+                receipts_dir=receipts_dir,
+                gdrive_archiver=gdrive_archiver,
+            )
+        elif args.imap:
+            records = fetch_imap_messages(
+                host=args.imap_host,
+                port=args.imap_port,
+                folder=args.imap_folder,
+                credentials_path=args.imap_env,
+                query=args.query,
+                newer_than_days=(args.days if args.days > 0 else None),
+                max_results=args.max_results,
+                ipv4_only=args.ipv4,
+            )
+            eff_provider = args.provider or (
+                "Gmail" if "gmail" in args.imap_host.lower() else "IMAP"
+            )
+            output["import"] = ingest_email_records(
+                con,
+                records,
+                provider=eff_provider,
+                source_ref=f"imap:{args.imap_host}:{args.days}d",
                 receipts_dir=receipts_dir,
                 gdrive_archiver=gdrive_archiver,
             )

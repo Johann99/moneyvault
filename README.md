@@ -156,6 +156,6 @@ The wizard walks you through 4 simple steps:
 | `scripts/export.py` | Optional read-only tab exporter (local CSV bundle or opt-in Google Sheets push) |
 | `scripts/discover_banks.py`, `scripts/inspect_banks.py` | On-demand CLI to search and inspect Enable Banking providers |
 | `warehouse/` | Core engine: `config`, `schema`, `ingest`, `matching`, `rules`, `redact`, `sync`, `notify`, `query`, `mcp_server`, `export`, `cli`, `setup_wizard`, `web_ui` |
-| `connectors/` | Modular read-only connectors: `trade_republic`, `bank_files` (CSV & CAMT.053), `gmail` (read-only Gmail API & local `.eml`/`.json` receipts), `manual_assets`, `market_prices`, `fx_rates` |
+| `connectors/` | Modular read-only connectors: `trade_republic`, `bank_files` (CSV & CAMT.053), `imap_mail` (zero-dep read-only IMAP for Gmail/iCloud/GMX/Web.de/Posteo), `gmail` (Gmail OAuth & local `.eml`/`.json`), `gdrive_receipts` (opt-in Drive PDF archive), `manual_assets`, `market_prices`, `fx_rates` |
 | `pyproject.toml`, `Dockerfile` | Standard Python package (`moneyvault` CLI entrypoint) and non-root container image |
 | `tests/*_offline.py` | 10 synthetic offline test suites (zero real keys or network calls required) |

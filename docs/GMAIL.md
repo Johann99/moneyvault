@@ -12,7 +12,32 @@ Bank statements often show cryptic legal names (e.g. a local grocery franchisee)
 
 ---
 
-## Option A: Local Offline Email Import (Zero Extra Dependencies)
+## Option A: Read-Only IMAP + App Password (Recommended — Zero Google Cloud, Works With Any Provider)
+
+The simplest, zero-overhead way to connect **Gmail, iCloud, GMX, Web.de, Posteo, Mailbox.org, Fastmail, or Outlook** — **zero Google Cloud OAuth setup, zero 7-day token expiry, zero extra Python packages** (uses Python's built-in TLS `imaplib.IMAP4_SSL` with `readonly=True` and `BODY.PEEK[]` so messages are never even marked as read):
+
+1. Create a read-only **App Password** for your mailbox:
+   - **Gmail**: Visit [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords) → name it `MoneyVault` → copy the 16-character password.
+   - **iCloud / GMX / Web.de / Posteo / Fastmail**: Use your provider's IMAP host (e.g. `imap.mail.me.com`, `imap.gmx.net`, `imap.web.de`, `posteo.de`) + App Password.
+2. Save credentials outside Git with strict permissions:
+   ```sh
+   mkdir -p ~/.config/moneyvault && chmod 700 ~/.config/moneyvault
+   cat > ~/.config/moneyvault/imap.env <<'EOF'
+   IMAP_USER=your.email@example.com
+   IMAP_PASSWORD=xxxx xxxx xxxx xxxx
+   EOF
+   chmod 600 ~/.config/moneyvault/imap.env
+   ```
+3. Run once (or enable `"email": {"enabled": true, ...}` in `~/.config/moneyvault/config.json` so `scripts/sync.py` handles it automatically):
+   ```sh
+   .venv/bin/python scripts/gmail_import.py --imap --days 90 --save-attachments
+   ```
+
+On Gmail (`imap.gmail.com`), MoneyVault automatically detects your localized *All Mail* folder (`[Gmail]/All Mail`, `[Gmail]/Alle Nachrichten`, etc.), runs Gmail's fast server-side `X-GM-RAW` finance filter, and extracts clickable `gmail_link`s + `thread_id`s for 1:N `thread_chain` linking!
+
+---
+
+## Option B: Local Offline Email Import (Zero Extra Dependencies)
 
 Import `.json`, `.jsonl`, `.eml`, or a folder of `.eml` files with zero external packages or network calls:
 
@@ -38,7 +63,7 @@ Expected JSON format (single object, JSON array, `{"messages": [...]}`, or JSONL
 
 ---
 
-## Option B: Live Read-Only Gmail API Fetch (Opt-In)
+## Option C: Live Gmail OAuth API Fetch (Optional Alternative)
 
 ### 1. Install optional Gmail dependencies
 
@@ -72,7 +97,7 @@ On a headless server (e.g. Linux homelab), authorize once on your laptop to gene
 
 ---
 
-## Option C: Clean Google Drive Receipt Archival (Opt-In)
+## Option D: Clean Google Drive Receipt Archival (Opt-In)
 
 Want every matched PDF invoice cleanly filed in Google Drive (`<Your Folder>/<YYYY>/<date>_<merchant>_<filename>.pdf`) with a clickable **`context_gdrive_links`** column right inside your DuckDB warehouse and `data_transactions` Google Sheet?
 
@@ -90,7 +115,7 @@ Uploads are **100% idempotent** (deduplicated by `sha256` both in DuckDB and via
 
 ### Automatic Sync via `config.json`
 
-To run read-only Gmail ingestion and Google Drive archival automatically inside `scripts/sync.py` (with zero custom wrapper scripts on a server), add a `"gmail"` section to `~/.config/moneyvault/config.json` — see [config.json.example](../config.json.example) and [docs/AUTOMATION.md](AUTOMATION.md). If `gmail-token.json` is not yet present on a headless host, `scripts/sync.py` never hangs waiting for a browser; it exits cleanly with code `2` (`reauth_required`).
+To run read-only IMAP email ingestion (or Gmail OAuth) and Google Drive archival automatically inside `scripts/sync.py` (with zero custom wrapper scripts on a server), add an `"email"` section to `~/.config/moneyvault/config.json` — see [config.json.example](../config.json.example) and [docs/AUTOMATION.md](AUTOMATION.md). If `imap.env` is not yet present on a headless host, `scripts/sync.py` never hangs; it exits cleanly with code `2` (`credentials_missing`).
 
 ---
 

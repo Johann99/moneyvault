@@ -1119,6 +1119,130 @@ def test_pdf_gdrive_and_annotation_writeback(base: Path, db_path: Path) -> None:
     else:
         raise AssertionError("Expected ConfigError for path traversal in config.json")
 
+    # 7. Read-only IMAP connector (Gmail X-GM-RAW + localized \All folder + generic IMAP + chmod 600 guard)
+    from connectors.imap_mail import fetch_imap_messages
+
+    imap_env = base / "imap.env"
+    imap_env.write_text("IMAP_USER=test@example.com\nIMAP_PASSWORD=abcd efgh ijkl mnop\n", encoding="utf-8")
+    os.chmod(imap_env, 0o644)
+    try:
+        fetch_imap_messages(host="imap.gmail.com", credentials_path=imap_env, imap_factory=lambda h, p: None)
+    except WarehouseError:
+        pass
+    else:
+        raise AssertionError("Expected WarehouseError for insecure 0644 imap.env")
+
+    os.chmod(imap_env, 0o600)
+    sample_eml = (
+        b"Message-ID: <imap-inv-1@example.test>\r\n"
+        b"Date: Thu, 19 Mar 2026 09:30:00 +0100\r\n"
+        b"From: StromWerk <rechnung@stromwerk.example>\r\n"
+        b"Subject: Ihre Strom-Rechnung 03/2026\r\n"
+        b"MIME-Version: 1.0\r\n"
+        b"Content-Type: multipart/mixed; boundary=\"B1\"\r\n\r\n"
+        b"--B1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+        b"Rechnungsnummer: STR-2026-03\r\nGesamtbetrag: 89,40 EUR\r\n"
+        b"--B1\r\nContent-Type: application/pdf; name=\"Rechnung_Strom.pdf\"\r\n"
+        b"Content-Disposition: attachment; filename=\"Rechnung_Strom.pdf\"\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\n"
+        + base64.b64encode(b"%PDF-1.4\n% synthetic strom pdf\n")
+        + b"\r\n--B1--\r\n"
+    )
+    private_eml = (
+        b"Message-ID: <priv-1@example.test>\r\n"
+        b"Date: Thu, 19 Mar 2026 10:00:00 +0100\r\n"
+        b"From: Friend <friend@example.test>\r\n"
+        b"Subject: Dinner tonight?\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nSee you at 7!\r\n"
+    )
+
+    imap_log = []
+
+    class FakeImapClient:
+        def __init__(self, is_gmail: bool):
+            self.is_gmail = is_gmail
+
+        def login(self, user, password):
+            imap_log.append(("login", user, password))
+            return "OK", [b"Logged in"]
+
+        def list(self):
+            if self.is_gmail:
+                return "OK", [rb'(\HasNoChildren \All) "/" "[Gmail]/Alle Nachrichten"']
+            return "OK", [rb'(\HasNoChildren) "/" "INBOX"']
+
+        def select(self, mailbox, readonly=False):
+            assert readonly is True, "IMAP must always select readonly=True!"
+            imap_log.append(("select", mailbox, readonly))
+            return "OK", [b"2"]
+
+        def uid(self, cmd, *args):
+            if cmd == "SEARCH":
+                imap_log.append(("search", args))
+                if self.is_gmail and "X-GM-RAW" in args:
+                    return "OK", [b"101"]
+                return "OK", [b"101 102"]
+            if cmd == "FETCH":
+                uid_s, spec = args[0], args[1]
+                assert "BODY.PEEK" in spec, "IMAP must always use BODY.PEEK to preserve \\Seen!"
+                if "HEADER.FIELDS" in spec:
+                    hdr = b"From: StromWerk\r\nSubject: Ihre Strom-Rechnung 03/2026\r\n" if uid_s == "101" else b"From: Friend\r\nSubject: Dinner tonight?\r\n"
+                    return "OK", [(b"1 (BODY[HEADER.FIELDS] {40}", hdr), b")"]
+                if uid_s == "101":
+                    meta = b"1 (X-GM-MSGID 1829000000000000 X-GM-THRID 1829000000000001 BODY[] {500}" if self.is_gmail else b"1 (BODY[] {500}"
+                    return "OK", [(meta, sample_eml), b")"]
+                return "OK", [(b"2 (BODY[] {100}", private_eml), b")"]
+            return "NO", []
+
+        def logout(self):
+            return "BYE", []
+
+    # Gmail IMAP: strips app password spaces, detects localized '[Gmail]/Alle Nachrichten', sets gmail_link + thread_id + PDF attachment
+    gm_recs = fetch_imap_messages(
+        host="imap.gmail.com",
+        credentials_path=imap_env,
+        folder="auto",
+        newer_than_days=30,
+        imap_factory=lambda h, p: FakeImapClient(is_gmail=True),
+    )
+    assert ("login", "test@example.com", "abcdefghijklmnop") in imap_log
+    assert any(e[0] == "select" and "Alle Nachrichten" in e[1] and e[2] is True for e in imap_log)
+    assert len(gm_recs) == 1
+    assert gm_recs[0]["gmail_link"].startswith("https://mail.google.com/mail/u/0/#all/")
+    assert gm_recs[0]["thread_id"] is not None
+    assert gm_recs[0]["attachments"][0]["filename"] == "Rechnung_Strom.pdf"
+
+    # Generic IMAP (e.g. Posteo/GMX/iCloud): pre-filters headers and skips private non-financial email (uid 102)!
+    gen_recs = fetch_imap_messages(
+        host="imap.gmx.net",
+        credentials_path=imap_env,
+        folder="auto",
+        newer_than_days=30,
+        imap_factory=lambda h, p: FakeImapClient(is_gmail=False),
+    )
+    assert len(gen_recs) == 1
+    assert "Strom-Rechnung" in gen_recs[0]["subject"]
+
+    # Email config block parsing in warehouse.config
+    write_json(
+        cfg_dir / "config.json",
+        {
+            "email": {
+                "enabled": True,
+                "host": "imap.gmail.com",
+                "folder": "auto",
+                "days": 60,
+                "gdrive_folder_id": "drv-123",
+                "ipv4": True,
+            }
+        },
+    )
+    e_cfg = load_user_config(cfg_dir)["email"]
+    assert e_cfg["enabled"] is True
+    assert e_cfg["provider"] == "Gmail"
+    assert e_cfg["credentials"] == str(cfg_dir / "imap.env")
+    assert e_cfg["gdrive_folder_id"] == "drv-123"
+
 
 def main() -> None:
     os.umask(0o077)

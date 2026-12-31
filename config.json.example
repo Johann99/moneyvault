@@ -18,8 +18,13 @@
       "auth_hosts": ["www.paypal.com", "paypal.com"]
     }
   ],
-  "gmail": {
+  "email": {
     "enabled": false,
+    "provider": "Gmail",
+    "host": "imap.gmail.com",
+    "port": 993,
+    "folder": "auto",
+    "credentials": "imap.env",
     "days": 90,
     "max_results": 200,
     "save_attachments": true,

@@ -28,6 +28,7 @@ from connectors.gmail import (  # noqa: E402
     ingest_email_records,
     match_receipt_context,
 )
+from connectors.imap_mail import fetch_imap_messages  # noqa: E402
 from warehouse.config import (  # noqa: E402
     ConfigError,
     configured_banks,
@@ -99,6 +100,7 @@ def main() -> int:
         except ConfigError as exc:
             raise bi.Stop(str(exc)) from None
 
+        email_cfg = user_cfg["email"]
         gmail_cfg = user_cfg["gmail"]
         gs_cfg = user_cfg["export"]["google_sheets"]
 
@@ -113,6 +115,16 @@ def main() -> int:
         )
         if args.dry_run:
             dry_payload = {"mode": "dry_run", "plans": plans}
+            if email_cfg["enabled"]:
+                dry_payload["email"] = {
+                    "enabled": True,
+                    "provider": email_cfg["provider"],
+                    "host": email_cfg["host"],
+                    "days": email_cfg["days"],
+                    "save_attachments": email_cfg["save_attachments"],
+                    "gdrive_enabled": bool(email_cfg["gdrive_folder_id"]),
+                    "credentials_present": Path(email_cfg["credentials"]).is_file(),
+                }
             if gmail_cfg["enabled"]:
                 dry_payload["gmail"] = {
                     "enabled": True,
@@ -169,6 +181,46 @@ def main() -> int:
         if rules_file.is_file() or annotations_file.is_file():
             rules_stats = apply_rules(con, rules_path=rules_file, annotations_path=annotations_file)
 
+        email_stats = None
+        if not args.skip_fetch and not args.no_gmail and email_cfg["enabled"]:
+            if not Path(email_cfg["credentials"]).is_file():
+                email_stats = {"status": "credentials_missing"}
+                reauth_needed.append(f"Email({email_cfg['provider']})")
+            else:
+                try:
+                    records = fetch_imap_messages(
+                        host=email_cfg["host"],
+                        port=email_cfg["port"],
+                        folder=email_cfg["folder"],
+                        credentials_path=Path(email_cfg["credentials"]),
+                        query=email_cfg["query"] or DEFAULT_GMAIL_QUERY,
+                        newer_than_days=(email_cfg["days"] if email_cfg["days"] > 0 else None),
+                        max_results=email_cfg["max_results"],
+                        timeout=email_cfg["timeout"],
+                        ipv4_only=email_cfg["ipv4"],
+                    )
+                    archiver = None
+                    if email_cfg["gdrive_folder_id"]:
+                        archiver = GoogleDriveReceiptArchiver(
+                            root_folder_id=email_cfg["gdrive_folder_id"],
+                            credentials_path=Path(email_cfg["gdrive_credentials"]),
+                            token_path=Path(email_cfg["gdrive_token"]),
+                            ipv4_only=email_cfg["ipv4"],
+                        )
+                    email_stats = ingest_email_records(
+                        con,
+                        records,
+                        provider=email_cfg["provider"],
+                        source_ref=f"imap_sync:{email_cfg['host']}:{email_cfg['days']}d",
+                        receipts_dir=(
+                            Path(email_cfg["receipts_dir"]) if email_cfg["save_attachments"] else None
+                        ),
+                        gdrive_archiver=archiver,
+                    )
+                except (WarehouseError, OSError) as exc:
+                    email_stats = {"status": "error", "error": str(exc)}
+                    any_failed = True
+
         gmail_stats = None
         if not args.skip_fetch and not args.no_gmail and gmail_cfg["enabled"]:
             if not Path(gmail_cfg["token"]).is_file() and not args.allow_reauth:
@@ -217,6 +269,8 @@ def main() -> int:
         }
         if rules_stats is not None:
             output["rules"] = rules_stats
+        if email_stats is not None:
+            output["email"] = email_stats
         if gmail_stats is not None:
             output["gmail"] = gmail_stats
         if context_stats is not None:

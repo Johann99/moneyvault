@@ -80,6 +80,54 @@ def _resolve_config_path(base_dir: Path, raw_value: Optional[str], default_name:
     return str(base_dir / candidate)
 
 
+def _parse_email_config(base_dir: Path, raw_email: Any) -> Dict[str, Any]:
+    if raw_email is None:
+        raw_email = {}
+    if not isinstance(raw_email, dict):
+        raise ConfigError("'email' in config.json must be a JSON object.")
+    port = int(raw_email.get("port", 993))
+    if port < 1 or port > 65535:
+        raise ConfigError("'email.port' must be between 1 and 65535.")
+    days = int(raw_email.get("days", 90))
+    if days < 0:
+        raise ConfigError("'email.days' must be >= 0.")
+    max_results = int(raw_email.get("max_results", 200))
+    if max_results < 1 or max_results > 1000:
+        raise ConfigError("'email.max_results' must be between 1 and 1000.")
+    timeout = int(raw_email.get("timeout", 30))
+    if timeout < 1:
+        raise ConfigError("'email.timeout' must be >= 1.")
+    host = str(raw_email.get("host") or "imap.gmail.com").strip()
+    if not VALID_HOST_RE.fullmatch(host.lower()) or "." not in host:
+        raise ConfigError(f"Invalid 'email.host' in config.json: {host!r}")
+    provider = str(raw_email.get("provider") or ("Gmail" if "gmail" in host.lower() else "IMAP")).strip()
+    folder = str(raw_email.get("folder") or "auto").strip() or "auto"
+    gdrive_folder_id = str(raw_email.get("gdrive_folder_id") or "").strip() or None
+    query = str(raw_email.get("query") or "").strip() or None
+    return {
+        "enabled": bool(raw_email.get("enabled", False)),
+        "provider": provider,
+        "host": host,
+        "port": port,
+        "folder": folder,
+        "credentials": _resolve_config_path(base_dir, raw_email.get("credentials"), "imap.env"),
+        "query": query,
+        "days": days,
+        "max_results": max_results,
+        "save_attachments": bool(raw_email.get("save_attachments", True)),
+        "receipts_dir": _resolve_config_path(base_dir, raw_email.get("receipts_dir"), "receipts"),
+        "gdrive_folder_id": gdrive_folder_id,
+        "gdrive_credentials": _resolve_config_path(
+            base_dir, raw_email.get("gdrive_credentials"), "google-service-account.json"
+        ),
+        "gdrive_token": _resolve_config_path(
+            base_dir, raw_email.get("gdrive_token"), "gdrive-token.json"
+        ),
+        "timeout": timeout,
+        "ipv4": bool(raw_email.get("ipv4", False)),
+    }
+
+
 def _parse_gmail_config(base_dir: Path, raw_gmail: Any) -> Dict[str, Any]:
     if raw_gmail is None:
         raw_gmail = {}
@@ -164,6 +212,7 @@ def load_user_config(base_dir: Path) -> Dict[str, Any]:
             "psu_type": DEFAULT_PSU_TYPE,
             "language": DEFAULT_LANGUAGE,
             "banks": [],
+            "email": _parse_email_config(base_dir, {}),
             "gmail": _parse_gmail_config(base_dir, {}),
             "export": _parse_export_config(base_dir, {}),
         }
@@ -208,6 +257,7 @@ def load_user_config(base_dir: Path) -> Dict[str, Any]:
         "psu_type": psu_type,
         "language": language,
         "banks": banks,
+        "email": _parse_email_config(base_dir, raw.get("email")),
         "gmail": _parse_gmail_config(base_dir, raw.get("gmail")),
         "export": _parse_export_config(base_dir, raw.get("export")),
     }

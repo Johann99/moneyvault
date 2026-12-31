@@ -41,8 +41,12 @@ Instead of maintaining custom shell scripts on a server, you can declare optiona
 ```json
 {
   "banks": ["C24", "N26", "PayPal"],
-  "gmail": {
+  "email": {
     "enabled": true,
+    "provider": "Gmail",
+    "host": "imap.gmail.com",
+    "folder": "auto",
+    "credentials": "imap.env",
     "days": 90,
     "save_attachments": true,
     "gdrive_folder_id": "<YOUR_DRIVE_FOLDER_ID>",
