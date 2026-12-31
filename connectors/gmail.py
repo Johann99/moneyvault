@@ -166,8 +166,49 @@ _TOTAL_CUE_RE = re.compile(
     r"rückzahlungsbetrag|rueckzahlungsbetrag|zahlungsbetrag|summe|betrag|"
     r"grand\s+total|order\s+total|total\s+paid|amount\s+paid|refund\s+amount|total)"
     r"[^\n\r]{0,36}?"
-    rf"(?:({_CURR_TOKEN})\s*({_NUMBER_PATTERN})|({_NUMBER_PATTERN})\s*({_CURR_TOKEN}))",
+    rf"(?:({_CURR_TOKEN})\s*-?\s*({_NUMBER_PATTERN})|-?\s*({_NUMBER_PATTERN})\s*({_CURR_TOKEN}))",
     re.IGNORECASE,
+)
+_NEGATIVE_TOTAL_CUE_RE = re.compile(
+    r"(?:gesamtbetrag|gesamtsumme|endbetrag|rechnungsbetrag|summe|betrag|"
+    r"grand\s+total|order\s+total|total)"
+    r"[^\n\r]{0,36}?"
+    rf"(?:({_CURR_TOKEN})\s*-\s*({_NUMBER_PATTERN})|-\s*({_NUMBER_PATTERN})\s*({_CURR_TOKEN}))",
+    re.IGNORECASE,
+)
+_ACTIVE_CREDIT_NOTE_KEYWORDS = (
+    "gutschrift",
+    "rückerstattung",
+    "rueckerstattung",
+    "erstattungsbetrag",
+    "rückzahlungsbetrag",
+    "rueckzahlungsbetrag",
+    "haben wir erstattet",
+    "wurde erstattet",
+    "wurde zurückerstattet",
+    "credit memo",
+    "refund issued",
+    "we've refunded",
+    "we have refunded",
+    "has been refunded",
+)
+INTERMEDIARY_COUNTERPARTY_HINTS = (
+    "klarna",
+    "paypal",
+    "sumup",
+    "zettle",
+    "izettle",
+    "square",
+    "stripe",
+    "adyen",
+    "mollie",
+    "ec-pos",
+    "kartenzahlung",
+    "ec-karte",
+    "girocard",
+    "apple pay",
+    "google pay",
+    "crv*",
 )
 _ITEM_CUE_RE = re.compile(
     r"(?:artikel|items?|produkt|leistung|tarif|beschreibung)\s*:\s*([^\n\r]{3,180})",
@@ -358,15 +399,22 @@ def _classify_doc_type(subject: str, body: str) -> str:
     """Classifies document type, prioritizing subject cues over boilerplate legal/refund footers in body."""
     subj_lower = (subject or "").lower()
     body_lower = (body or "").lower()
+    body_top = body_lower[:1500]
 
     # 1. Strong subject-level classification wins (prevents receipt footers like
     #    "Erstattung beantragen" or "cancellation refund policy" from turning purchases into refunds).
     subj_type = _match_doc_type_text(subj_lower)
     if subj_type is not None:
+        # Credit notes (e.g. Apple's "Deine Rechnung von Apple" with negative total or explicit Gutschrift)
+        if subj_type == "invoice" and (
+            _NEGATIVE_TOTAL_CUE_RE.search(body_top)
+            or any(k in body_top for k in _ACTIVE_CREDIT_NOTE_KEYWORDS)
+        ):
+            return "refund"
         return subj_type
 
-    # 2. Fall back to body text (checking top 1200 chars first to avoid legal footers at the bottom).
-    top_type = _match_doc_type_text(body_lower[:1200])
+    # 2. Fall back to body text (checking top 1500 chars first to avoid legal footers at the bottom).
+    top_type = _match_doc_type_text(body_top)
     if top_type is not None:
         return top_type
     full_type = _match_doc_type_text(body_lower)
@@ -1072,6 +1120,22 @@ def _tokenize_merchant(text: Optional[str]) -> Set[str]:
     return {t for t in tokens if t not in MERCHANT_STOPWORDS and not t.isdigit()}
 
 
+def _allows_amount_only_fallback(tx: Dict[str, Any]) -> bool:
+    """Allows amount-only unique-window matching only when the bank counterparty is blank or an intermediary/POS.
+
+    Prevents false positives between two clearly distinct named brands (e.g. Apple vs. MAINGAU Energie)
+    that happen to share the same small amount within a few days.
+    """
+    cp_raw = (tx.get("counterparty_name") or "").strip().lower()
+    if not cp_raw:
+        return True
+    if any(hint in cp_raw for hint in INTERMEDIARY_COUNTERPARTY_HINTS):
+        return True
+    if re.search(r"\bpos\b", cp_raw):
+        return True
+    return len(_tokenize_merchant(cp_raw)) == 0
+
+
 def _direction_matches(doc_type: str, tx_direction: str) -> bool:
     tx_dir = (tx_direction or "").upper()
     if doc_type in ("refund", "return"):
@@ -1254,7 +1318,7 @@ def match_receipt_context(con: duckdb.DuckDBPyConnection) -> Dict[str, Any]:
             overlap = rc["tokens"] & tx["tokens"]
             if overlap:
                 merchant_hits.append((0, abs(delta), tx["tx_key"], rc["context_id"], rc["doc_type"], rc_domain, "amount_date_merchant", "high"))
-            elif unique_min_delta <= delta <= unique_max_delta:
+            elif unique_min_delta <= delta <= unique_max_delta and _allows_amount_only_fallback(tx):
                 amount_only_hits.append((1, abs(delta), tx["tx_key"], rc["context_id"], rc["doc_type"], rc_domain, "amount_unique_window", "medium"))
 
         if merchant_hits:

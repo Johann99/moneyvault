@@ -34,6 +34,36 @@ Keep your local DuckDB warehouse fresh automatically — and optionally mirror c
 
 Only `data_*` tabs (`data_overview`, `data_balances`, `data_cashflow`, `data_depot_positions`, `data_depot_tax`, and optionally `data_transactions`) are ever touched. Your own tabs (charts, budgets, notes) remain intact.
 
+### Declarative `config.json` (Zero Wrapper Scripts!)
+
+Instead of maintaining custom shell scripts on a server, you can declare optional **Gmail receipt sync**, **Google Drive PDF archival**, and **Google Sheets export** directly inside `~/.config/moneyvault/config.json` (see [config.json.example](../config.json.example)):
+
+```json
+{
+  "banks": ["C24", "N26", "PayPal"],
+  "gmail": {
+    "enabled": true,
+    "days": 90,
+    "save_attachments": true,
+    "gdrive_folder_id": "<YOUR_DRIVE_FOLDER_ID>",
+    "gdrive_credentials": "google-service-account.json",
+    "ipv4": true
+  },
+  "export": {
+    "google_sheets": {
+      "enabled": true,
+      "spreadsheet_id": "<YOUR_SPREADSHEET_ID>",
+      "credentials": "google-service-account.json",
+      "full": true,
+      "timeout": 30,
+      "ipv4": true
+    }
+  }
+}
+```
+
+Then `scripts/sync.py` handles **all four steps natively** (bank fetch → DuckDB ingest & matching → read-only Gmail/PDF/Drive sync → Google Sheets export) in a single command — no custom scripts outside Git required! Use `--dry-run` to preview the plan offline, or `--no-gmail` / `--no-export` to skip optional steps on demand.
+
 ---
 
 ## 2. Scheduled Local Sync by OS

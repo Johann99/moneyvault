@@ -68,6 +68,93 @@ def normalize_hosts(hosts: Optional[Sequence[str]]) -> List[str]:
     return result
 
 
+def _resolve_config_path(base_dir: Path, raw_value: Optional[str], default_name: str) -> str:
+    if raw_value is None or not str(raw_value).strip():
+        return str(base_dir / default_name)
+    cleaned = str(raw_value).strip()
+    if ".." in Path(cleaned).parts:
+        raise ConfigError(f"Path traversal not allowed in config.json: {cleaned!r}")
+    candidate = Path(cleaned).expanduser()
+    if candidate.is_absolute():
+        return str(candidate)
+    return str(base_dir / candidate)
+
+
+def _parse_gmail_config(base_dir: Path, raw_gmail: Any) -> Dict[str, Any]:
+    if raw_gmail is None:
+        raw_gmail = {}
+    if not isinstance(raw_gmail, dict):
+        raise ConfigError("'gmail' in config.json must be a JSON object.")
+    days = int(raw_gmail.get("days", 90))
+    if days < 0:
+        raise ConfigError("'gmail.days' must be >= 0.")
+    max_results = int(raw_gmail.get("max_results", 200))
+    if max_results < 1 or max_results > 1000:
+        raise ConfigError("'gmail.max_results' must be between 1 and 1000.")
+    gdrive_folder_id = str(raw_gmail.get("gdrive_folder_id") or "").strip() or None
+    query = str(raw_gmail.get("query") or "").strip() or None
+    return {
+        "enabled": bool(raw_gmail.get("enabled", False)),
+        "credentials": _resolve_config_path(
+            base_dir, raw_gmail.get("credentials"), "gmail-credentials.json"
+        ),
+        "token": _resolve_config_path(base_dir, raw_gmail.get("token"), "gmail-token.json"),
+        "query": query,
+        "days": days,
+        "max_results": max_results,
+        "include_attachments": bool(raw_gmail.get("include_attachments", True)),
+        "save_attachments": bool(raw_gmail.get("save_attachments", True)),
+        "receipts_dir": _resolve_config_path(base_dir, raw_gmail.get("receipts_dir"), "receipts"),
+        "gdrive_folder_id": gdrive_folder_id,
+        "gdrive_credentials": _resolve_config_path(
+            base_dir, raw_gmail.get("gdrive_credentials"), "google-service-account.json"
+        ),
+        "gdrive_token": _resolve_config_path(
+            base_dir, raw_gmail.get("gdrive_token"), "gdrive-token.json"
+        ),
+        "ipv4": bool(raw_gmail.get("ipv4", False)),
+    }
+
+
+def _parse_export_config(base_dir: Path, raw_export: Any) -> Dict[str, Any]:
+    if raw_export is None:
+        raw_export = {}
+    if not isinstance(raw_export, dict):
+        raise ConfigError("'export' in config.json must be a JSON object.")
+    raw_gs = raw_export.get("google_sheets") or {}
+    if not isinstance(raw_gs, dict):
+        raise ConfigError("'export.google_sheets' in config.json must be a JSON object.")
+    timeout = int(raw_gs.get("timeout", 30))
+    if timeout < 1:
+        raise ConfigError("'export.google_sheets.timeout' must be >= 1.")
+    max_tx_rows = int(raw_gs.get("max_tx_rows", 5000))
+    if max_tx_rows < 1:
+        raise ConfigError("'export.google_sheets.max_tx_rows' must be >= 1.")
+    redact_mode = raw_gs.get("redact_mode")
+    if redact_mode is not None:
+        redact_mode = str(redact_mode).strip().lower() or None
+        if redact_mode not in (None, "standard", "strict"):
+            raise ConfigError("'export.google_sheets.redact_mode' must be 'standard', 'strict', or null.")
+    spreadsheet_id = str(raw_gs.get("spreadsheet_id") or "").strip() or None
+    enabled = bool(raw_gs.get("enabled", False))
+    if enabled and not spreadsheet_id:
+        raise ConfigError("'export.google_sheets.spreadsheet_id' is required when enabled=true.")
+    return {
+        "google_sheets": {
+            "enabled": enabled,
+            "spreadsheet_id": spreadsheet_id,
+            "credentials": _resolve_config_path(
+                base_dir, raw_gs.get("credentials"), "google-service-account.json"
+            ),
+            "full": bool(raw_gs.get("full", False)),
+            "max_tx_rows": max_tx_rows,
+            "redact_mode": redact_mode,
+            "timeout": timeout,
+            "ipv4": bool(raw_gs.get("ipv4", False)),
+        }
+    }
+
+
 def load_user_config(base_dir: Path) -> Dict[str, Any]:
     """Loads ~/.config/moneyvault/config.json if present."""
     cfg_path = base_dir / "config.json"
@@ -77,6 +164,8 @@ def load_user_config(base_dir: Path) -> Dict[str, Any]:
             "psu_type": DEFAULT_PSU_TYPE,
             "language": DEFAULT_LANGUAGE,
             "banks": [],
+            "gmail": _parse_gmail_config(base_dir, {}),
+            "export": _parse_export_config(base_dir, {}),
         }
     try:
         raw = json.loads(cfg_path.read_bytes())
@@ -119,6 +208,8 @@ def load_user_config(base_dir: Path) -> Dict[str, Any]:
         "psu_type": psu_type,
         "language": language,
         "banks": banks,
+        "gmail": _parse_gmail_config(base_dir, raw.get("gmail")),
+        "export": _parse_export_config(base_dir, raw.get("export")),
     }
 
 

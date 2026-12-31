@@ -1021,8 +1021,103 @@ def test_pdf_gdrive_and_annotation_writeback(base: Path, db_path: Path) -> None:
             redact_mode="strict",
         )
         assert red_det["rows"][0]["pdf_text_snippet"] == "[REDACTED]"
+
+        # 5. Systemic regression guards:
+        #    (a) Credit note with invoice subject ("Deine Rechnung" + negative total) classifies as refund
+        cn = parse_email_record(
+            {
+                "message_id": "unit-apple-cn",
+                "date": "2026-03-22",
+                "from": "Apple <no_reply@email.apple.com>",
+                "subject": "Deine Rechnung von Apple",
+                "body_text": "Belegnummer: MX9T10VLXY-1\nGesamtbetrag: -7,99 €",
+            }
+        )
+        assert cn["doc_type"] == "refund"
+        assert str(cn["amount"]) == "7.99"
+
+        #    (b) Cross-brand false positive guard: distinct named brand (EnergieWerk GmbH) MUST NOT
+        #        absorb an unrelated brand's invoice (OtherBrand) even when the amount is unique!
+        con.execute(
+            """
+            INSERT INTO normalized.transactions (
+                tx_key, account_key, provider, key_strategy, entry_reference, status,
+                booking_date, effective_date, direction, signed_amount, currency,
+                counterparty_name, remittance_text, content_hash, first_seen_run, last_seen_run, version_count
+            ) VALUES (
+                'tx-energy-fp', 'C24:hash-ctx-1', 'C24', 'entry_reference', 'TX-ENERGY-FP', 'BOOK',
+                DATE '2026-03-27', DATE '2026-03-27', 'DBIT', -7.99, 'EUR',
+                'EnergieWerk GmbH', 'Abschlag Strom', 'hash-fp', 'r1', 'r1', 1
+            )
+            """
+        )
+        ingest_email_records(
+            con,
+            [
+                {
+                    "message_id": "m-otherbrand-799",
+                    "date": "2026-03-27",
+                    "from": "MusicApp <billing@musicapp.example>",
+                    "subject": "Ihre Rechnung #MUS-7788",
+                    "body_text": "Gesamtbetrag: 7,99 €",
+                }
+            ],
+            provider="Gmail",
+            source_ref="fp_guard_test",
+        )
+        match_receipt_context(con)
+        fp_count = con.execute(
+            "SELECT context_count FROM analytics.booked_transactions WHERE tx_key = 'tx-energy-fp'"
+        ).fetchone()[0]
+        assert fp_count == 0
     finally:
         con.close()
+
+    # 6. Config-driven Gmail & Google Sheets parsing in warehouse.config (zero wrapper scripts)
+    from warehouse.config import ConfigError, load_user_config
+
+    cfg_dir = base / "cfg-test"
+    cfg_dir.mkdir()
+    write_json(
+        cfg_dir / "config.json",
+        {
+            "banks": ["C24"],
+            "gmail": {
+                "enabled": True,
+                "days": 60,
+                "save_attachments": True,
+                "gdrive_folder_id": "drv-root-1",
+                "ipv4": True,
+            },
+            "export": {
+                "google_sheets": {
+                    "enabled": True,
+                    "spreadsheet_id": "sheet-xyz",
+                    "full": True,
+                    "timeout": 45,
+                    "ipv4": True,
+                }
+            },
+        },
+    )
+    loaded = load_user_config(cfg_dir)
+    assert loaded["gmail"]["enabled"] is True
+    assert loaded["gmail"]["days"] == 60
+    assert loaded["gmail"]["gdrive_folder_id"] == "drv-root-1"
+    assert loaded["gmail"]["credentials"] == str(cfg_dir / "gmail-credentials.json")
+    assert loaded["export"]["google_sheets"]["enabled"] is True
+    assert loaded["export"]["google_sheets"]["spreadsheet_id"] == "sheet-xyz"
+    assert loaded["export"]["google_sheets"]["timeout"] == 45
+    assert loaded["export"]["google_sheets"]["ipv4"] is True
+
+    # Path traversal in config.json must be rejected
+    write_json(cfg_dir / "config.json", {"gmail": {"credentials": "../../etc/passwd"}})
+    try:
+        load_user_config(cfg_dir)
+    except ConfigError:
+        pass
+    else:
+        raise AssertionError("Expected ConfigError for path traversal in config.json")
 
 
 def main() -> None:

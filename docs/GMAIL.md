@@ -88,6 +88,10 @@ Want every matched PDF invoice cleanly filed in Google Drive (`<Your Folder>/<YY
 
 Uploads are **100% idempotent** (deduplicated by `sha256` both in DuckDB and via Google Drive `appProperties`), so re-running never creates duplicate folders or PDFs.
 
+### Automatic Sync via `config.json`
+
+To run read-only Gmail ingestion and Google Drive archival automatically inside `scripts/sync.py` (with zero custom wrapper scripts on a server), add a `"gmail"` section to `~/.config/moneyvault/config.json` — see [config.json.example](../config.json.example) and [docs/AUTOMATION.md](AUTOMATION.md). If `gmail-token.json` is not yet present on a headless host, `scripts/sync.py` never hangs waiting for a browser; it exits cleanly with code `2` (`reauth_required`).
+
 ---
 
 ## How Matching & DuckDB Layers Work
