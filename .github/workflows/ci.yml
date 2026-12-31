@@ -10,6 +10,26 @@ permissions:
   contents: read
 
 jobs:
+  commit-convention:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Enforce Conventional Commits
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python scripts/check_commit_msg.py --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          else
+            python scripts/check_commit_msg.py --all
+          fi
+
   offline-tests:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -48,3 +68,4 @@ jobs:
           python tests/fx_and_connectors_offline.py
           python tests/llm_ecosystem_offline.py
           python tests/context_and_gmail_offline.py
+          python tests/commit_msg_offline.py
