@@ -65,10 +65,10 @@ UI_HTML = r"""<!doctype html>
     border: 1px solid var(--border);
     background: var(--card);
     color: var(--text);
-    padding: 9px 14px;
+    padding: 9px 13px;
     border-radius: 10px;
     cursor: pointer;
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 600;
   }
   .step-btn.active {
@@ -86,18 +86,42 @@ UI_HTML = r"""<!doctype html>
   }
   h2 { margin: 0 0 8px; font-size: 20px; }
   h3 { margin: 18px 0 8px; font-size: 15px; }
-  p.hint { margin: 0 0 16px; color: var(--muted); font-size: 14px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+  p.hint { margin: 0 0 14px; color: var(--muted); font-size: 14px; }
+  .trust-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 10px;
+    margin: 0 0 18px;
+  }
+  .trust-item {
+    background: #f2f9f5;
+    border: 1px solid #cdebd7;
+    border-radius: 10px;
+    padding: 11px 13px;
+    font-size: 13px;
+    color: #164e2e;
+  }
+  .trust-item strong { display: block; margin-bottom: 2px; font-size: 13.5px; }
+  .safe-note {
+    background: #f2f9f5;
+    border-left: 3px solid #1a8a49;
+    padding: 10px 13px;
+    border-radius: 8px;
+    font-size: 13px;
+    color: #164e2e;
+    margin: 0 0 14px;
+  }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
   .stat-box {
     border: 1px solid var(--border);
     border-radius: 12px;
     padding: 14px;
     background: #fbfcfe;
   }
-  .stat-title { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
-  .stat-val { font-size: 18px; font-weight: 700; margin: 6px 0 4px; }
+  .stat-title { font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .stat-val { font-size: 17px; font-weight: 700; margin: 6px 0 4px; }
   label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 5px; }
-  input[type=text], input[type=password], input[type=date], select {
+  input[type=text], input[type=password], input[type=date], input[type=number], select {
     width: 100%;
     padding: 10px 12px;
     border: 1px solid var(--border);
@@ -152,7 +176,7 @@ UI_HTML = r"""<!doctype html>
   }
   .panel { display: none; }
   .panel.active { display: block; }
-  .checkline { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 14px; }
+  .checkline { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 14px; font-weight: 500; }
   .checkline input { width: auto; }
   .auth-box {
     margin-top: 14px;
@@ -163,13 +187,15 @@ UI_HTML = r"""<!doctype html>
     display: none;
   }
   .auth-box.show { display: block; }
+  a.inline-link { color: var(--primary); font-weight: 600; text-decoration: none; }
+  a.inline-link:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
     <span>MoneyVault</span>
-    <span class="pill">100% Local · Read-only</span>
+    <span class="pill">100% Local · Read-Only</span>
   </div>
   <div style="display:flex; gap:8px; align-items:center;">
     <span id="os-badge" class="pill muted">OS</span>
@@ -181,26 +207,41 @@ UI_HTML = r"""<!doctype html>
   <div id="banner" class="banner"></div>
 
   <nav class="stepper" aria-label="Setup steps">
-    <button class="step-btn active" data-step="overview" onclick="showStep('overview')">1. Overview</button>
+    <button class="step-btn active" data-step="overview" onclick="showStep('overview')">1. Start</button>
     <button class="step-btn" data-step="env" onclick="showStep('env')">2. Enable Banking</button>
     <button class="step-btn" data-step="banks" onclick="showStep('banks')">3. Banks</button>
     <button class="step-btn" data-step="sync" onclick="showStep('sync')">4. Connect &amp; Sync</button>
-    <button class="step-btn" data-step="depot" onclick="showStep('depot')">5. Depot (CSV)</button>
-    <button class="step-btn" data-step="llm" onclick="showStep('llm')">6. LLM, Export &amp; Auto</button>
+    <button class="step-btn" data-step="email" onclick="showStep('email')">5. Email Receipts</button>
+    <button class="step-btn" data-step="depot" onclick="showStep('depot')">6. Depot (CSV)</button>
+    <button class="step-btn" data-step="llm" onclick="showStep('llm')">7. LLM, Export &amp; Auto</button>
   </nav>
 
   <!-- 1. Overview -->
   <section id="panel-overview" class="panel active">
     <div class="card">
-      <h2>EU Banking Aggregator · Local Setup</h2>
+      <h2>Welcome to MoneyVault</h2>
       <p class="hint">
-        This interface runs strictly on your own machine (<code>127.0.0.1</code>). Keys, bank sessions, and your
-        DuckDB warehouse stay private under <code>~/.config/moneyvault/</code>.
+        Consolidate your EU bank accounts, PayPal, brokerage depot, and email receipts into one clean local layer for any LLM — in about 5 minutes.
       </p>
+      <div class="trust-strip">
+        <div class="trust-item">
+          <strong>100% Private &amp; On Your Machine</strong>
+          Runs only on <code>127.0.0.1</code>. Keys, passwords, and your DuckDB database stay locked (<code>chmod 600</code>) outside Git in <code>~/.config/moneyvault/</code>.
+        </div>
+        <div class="trust-item">
+          <strong>Strictly Read-Only</strong>
+          Uses regulated EU Open Banking (AIS) and read-only IMAP. MoneyVault can never transfer money, send emails, or edit your mailbox.
+        </div>
+        <div class="trust-item">
+          <strong>Zero Vendor Lock-In</strong>
+          No cloud account or subscription required. Plug in Claude, ChatGPT, Gemini, Cursor, Ollama — or opt into your own Google Sheet.
+        </div>
+      </div>
       <div class="grid" id="status-cards"></div>
       <div class="actions">
-        <button class="btn" onclick="showStep('env')">Start setup →</button>
-        <button class="btn secondary" onclick="showStep('llm')">Go to LLM &amp; Export</button>
+        <button class="btn" onclick="showStep('env')">Start guided setup →</button>
+        <button class="btn secondary" onclick="showStep('email')">Add email receipts</button>
+        <button class="btn secondary" onclick="showStep('llm')">LLM &amp; Export</button>
       </div>
     </div>
   </section>
@@ -208,20 +249,23 @@ UI_HTML = r"""<!doctype html>
   <!-- 2. Enable Banking -->
   <section id="panel-env" class="panel">
     <div class="card">
-      <h2>Step 2 · Configure Enable Banking</h2>
+      <h2>Step 2 · Connect Enable Banking (Free Personal AIS)</h2>
       <p class="hint">
-        Create a free personal <strong>AIS</strong> app (read-only) at Enable Banking with redirect URL
-        <code>https://localhost:8443/callback</code> and save your private PEM key
-        <strong>outside</strong> this Git repository (e.g. <code>~/.config/moneyvault/enable-banking.pem</code>).
+        Create a free personal <strong>AIS</strong> app at
+        <a class="inline-link" href="https://enablebanking.com/docs/api/linked-accounts/" target="_blank" rel="noopener noreferrer">Enable Banking ↗</a>
+        with redirect URL <code>https://localhost:8443/callback</code>, then save the downloaded PEM key outside this folder (e.g. <code>~/.config/moneyvault/enable-banking.pem</code>).
       </p>
+      <div class="safe-note">
+        <strong>Safe &amp; local:</strong> Your App ID and private key path are stored locally in <code>.env</code> with strict <code>chmod 600</code> permissions and never committed to Git.
+      </div>
       <div id="env-status-line" style="margin-bottom:12px;"></div>
       <label for="app-id">Enable Banking App ID (UUID)</label>
       <input id="app-id" type="password" placeholder="e.g. 12345678-1234-1234-1234-123456789abc" autocomplete="off">
-      <label for="key-path">Path to local PEM private key</label>
+      <label for="key-path">Path to your local PEM private key</label>
       <input id="key-path" type="text" placeholder="~/.config/moneyvault/enable-banking.pem">
       <div class="actions">
-        <button class="btn" onclick="saveEnv()">Save .env securely (mode 600)</button>
-        <button class="btn secondary" onclick="showStep('banks')">Next: Banks →</button>
+        <button class="btn" onclick="saveEnv()">Save securely (mode 600)</button>
+        <button class="btn secondary" onclick="showStep('banks')">Next: Choose Banks →</button>
       </div>
     </div>
   </section>
@@ -229,19 +273,19 @@ UI_HTML = r"""<!doctype html>
   <!-- 3. Banks -->
   <section id="panel-banks" class="panel">
     <div class="card">
-      <h2>Step 3 · Choose Your EU Banks</h2>
+      <h2>Step 3 · Choose Your EU Banks &amp; PayPal</h2>
       <p class="hint">
-        Works with any bank in the Enable Banking directory (e.g. ING-DiBa, DKB, C24, N26, PayPal, Sparkasse, Revolut).
-        Saved locally to <code>~/.config/moneyvault/config.json</code>.
+        Works with 2,500+ EU banks and PayPal (e.g. C24, N26, ING-DiBa, DKB, Sparkasse, Revolut, PayPal).
+        Saved cleanly to <code>~/.config/moneyvault/config.json</code>.
       </p>
       <div class="row">
         <div>
-          <label for="default-country">Default Country (ISO-2)</label>
+          <label for="default-country">Country (ISO-2)</label>
           <input id="default-country" type="text" value="DE" maxlength="2">
         </div>
         <div>
           <label for="new-bank-name">Bank Name (exact Enable Banking name)</label>
-          <input id="new-bank-name" type="text" placeholder="e.g. ING-DiBa">
+          <input id="new-bank-name" type="text" placeholder="e.g. C24, ING-DiBa, PayPal">
         </div>
         <div>
           <label for="new-bank-method">Auth Method (optional)</label>
@@ -251,6 +295,7 @@ UI_HTML = r"""<!doctype html>
       <div class="actions">
         <button class="btn secondary" onclick="addBankRow()">+ Add to list</button>
         <button class="btn" onclick="saveBanks()">Save bank list</button>
+        <button class="btn secondary" onclick="showStep('sync')">Next: Connect &amp; Sync →</button>
       </div>
 
       <h3>Configured Banks</h3>
@@ -259,7 +304,7 @@ UI_HTML = r"""<!doctype html>
         <tbody id="banks-tbody"></tbody>
       </table>
 
-      <h3>Optional: Search Enable Banking Directory (live query)</h3>
+      <h3>Not sure of the exact name? Search Enable Banking</h3>
       <div class="row">
         <div>
           <label for="discover-query">Search keyword</label>
@@ -276,10 +321,12 @@ UI_HTML = r"""<!doctype html>
   <!-- 4. Connect & Sync -->
   <section id="panel-sync" class="panel">
     <div class="card">
-      <h2>Step 4 · Connect &amp; Sync Banks</h2>
+      <h2>Step 4 · Authorize Read-Only Access &amp; Sync</h2>
+      <div class="safe-note">
+        <strong>You stay in control:</strong> Bank connections only run when you click. You approve read-only access directly at your bank (up to 180 days per consent) — MoneyVault never sees your bank password.
+      </div>
       <p class="hint">
-        Live bank calls only run when you click. After approving read-only access in your browser, a connection error on
-        <code>https://localhost:8443/callback?...</code> is expected — copy the full URL from the address bar and paste it below.
+        After approving in your browser, a connection error on <code>https://localhost:8443/callback?...</code> is completely expected — just copy the full URL from your browser address bar and paste it below.
       </p>
       <table>
         <thead><tr><th>Bank</th><th>Session</th><th>Remaining</th><th>Next sync from</th><th>Action</th></tr></thead>
@@ -311,48 +358,141 @@ UI_HTML = r"""<!doctype html>
       </div>
 
       <div class="actions">
-        <button class="btn" onclick="runLiveSync()">Sync active banks (Live)</button>
-        <button class="btn secondary" onclick="runLocalIngest()">Re-ingest &amp; match locally (Offline)</button>
+        <button class="btn" onclick="runLiveSync()">Sync active banks now</button>
+        <button class="btn secondary" onclick="runLocalIngest()">Re-match locally (Offline)</button>
+        <button class="btn secondary" onclick="showStep('email')">Next: Email Receipts →</button>
       </div>
     </div>
   </section>
 
-  <!-- 5. Depot -->
+  <!-- 5. Email Receipts (Optional) -->
+  <section id="panel-email" class="panel">
+    <div class="card">
+      <h2>Step 5 · Link Email Receipts &amp; Invoices (Optional · 15 sec)</h2>
+      <p class="hint">
+        Automatically match orders, utility contracts, PDF invoices, and refunds from your inbox onto your bank transactions — so cryptic charges like <em>Klarna</em> or <em>Amazon</em> become crystal-clear context with clickable Gmail links.
+      </p>
+      <div class="safe-note">
+        <strong>Strictly read-only &amp; private:</strong> Uses encrypted TLS IMAP with <code>readonly=True</code> and <code>BODY.PEEK[]</code> — never marks emails as read, never deletes or sends anything, and filters strictly for financial receipts. Your App Password is saved locally in <code>imap.env</code> (<code>chmod 600</code>), never in <code>config.json</code> or Git.
+      </div>
+      <div id="email-status-line" style="margin-bottom:12px;"></div>
+
+      <div class="row">
+        <div>
+          <label for="email-provider">Email Provider</label>
+          <select id="email-provider" onchange="applyEmailPreset()">
+            <option value="Gmail">Gmail (recommended · App Password)</option>
+            <option value="iCloud">iCloud Mail</option>
+            <option value="GMX">GMX</option>
+            <option value="Web.de">Web.de</option>
+            <option value="Posteo">Posteo</option>
+            <option value="Mailbox.org">Mailbox.org</option>
+            <option value="Fastmail">Fastmail</option>
+            <option value="Custom">Custom IMAP Server</option>
+          </select>
+        </div>
+        <div>
+          <label for="email-host">IMAP Host</label>
+          <input id="email-host" type="text" value="imap.gmail.com" placeholder="imap.gmail.com">
+        </div>
+        <div style="flex:0 0 110px;">
+          <label for="email-port">Port</label>
+          <input id="email-port" type="number" value="993" min="1" max="65535">
+        </div>
+      </div>
+
+      <p class="hint" id="email-provider-tip" style="margin-top:10px; margin-bottom:6px;">
+        For Gmail: open
+        <a class="inline-link" href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer">myaccount.google.com/apppasswords ↗</a>,
+        create an App Password named <code>MoneyVault</code>, and paste the 16 characters below (zero Google Cloud setup, never expires after 7 days).
+      </p>
+
+      <div class="row">
+        <div>
+          <label for="email-user">Email Address</label>
+          <input id="email-user" type="text" placeholder="you@example.com" autocomplete="off">
+        </div>
+        <div>
+          <label for="email-password">App Password (leave blank to keep existing)</label>
+          <input id="email-password" type="password" placeholder="xxxx xxxx xxxx xxxx" autocomplete="off">
+        </div>
+        <div style="flex:0 0 140px;">
+          <label for="email-days">Lookback (days)</label>
+          <input id="email-days" type="number" value="90" min="0" max="3650">
+        </div>
+      </div>
+
+      <label class="checkline">
+        <input id="email-enabled" type="checkbox" checked>
+        Enable automatic read-only receipt sync in daily <code>scripts/sync.py</code>
+      </label>
+      <label class="checkline">
+        <input id="email-save-pdf" type="checkbox" checked>
+        Archive PDF invoices locally under <code>~/.config/moneyvault/receipts/&lt;YYYY&gt;/</code> (<code>chmod 600</code>) &amp; extract PDF text
+      </label>
+      <label class="checkline">
+        <input id="email-ipv4" type="checkbox">
+        Use IPv4 only (recommended on Linux servers with slow IPv6)
+      </label>
+
+      <div class="actions">
+        <button class="btn" onclick="saveEmailConfig()">Save email settings (mode 600)</button>
+        <button class="btn secondary" onclick="syncEmailNow()">Fetch &amp; match receipts now</button>
+        <button class="btn secondary" onclick="showStep('depot')">Next: Depot (CSV) →</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. Depot -->
   <section id="panel-depot" class="panel">
     <div class="card">
-      <h2>Step 5 · Import Depot CSV (e.g. Trade Republic)</h2>
+      <h2>Step 6 · Import Depot CSV (Optional · e.g. Trade Republic)</h2>
       <p class="hint">
-        Securities-only depots without PSD2 access are imported locally from CSV files.
-        Importing the same file multiple times is 100% idempotent.
+        Brokerage depots without PSD2 access can be imported locally from CSV files.
+        Importing the same file multiple times is 100% safe and deduplicated automatically.
       </p>
       <label for="tr-csv-path">Local path to Trade Republic CSV export</label>
       <input id="tr-csv-path" type="text" placeholder="~/Downloads/trade_republic_export.csv">
       <div class="actions">
         <button class="btn" onclick="importTradeRepublic()">Import CSV into DuckDB</button>
+        <button class="btn secondary" onclick="showStep('llm')">Next: LLM, Export &amp; Auto →</button>
       </div>
     </div>
   </section>
 
-  <!-- 6. LLM, Export & Automation -->
+  <!-- 7. LLM, Export & Automation -->
   <section id="panel-llm" class="panel">
     <div class="card">
-      <h2>Step 6a · Connect Any LLM (Read-only MCP)</h2>
+      <h2>Step 7a · Connect Any LLM (Local MCP Server)</h2>
       <p class="hint">
-        Paste this JSON into any MCP-compatible client (Antigravity, Claude Desktop, Cursor, Windsurf, etc.).
-        The server opens DuckDB strictly read-only with no access to keys or local files.
+        Copy this JSON into any MCP-compatible AI client (Antigravity, Claude Desktop, Cursor, Windsurf, etc.).
       </p>
-      <pre id="mcp-json"></pre>
+      <div class="safe-note">
+        <strong>Locked-down sandbox:</strong> Opens DuckDB strictly <code>read_only=True</code> with <code>enable_external_access=False</code> — zero access to keys, passwords, or bank sessions.
+      </div>
+      <label class="checkline" style="margin-top:0;">
+        <input id="mcp-redact" type="checkbox" onchange="renderMcpSnippet()">
+        Enable privacy redaction (<code>--redact</code>: masks IBANs, account hashes &amp; email addresses for cloud LLMs)
+      </label>
+      <label class="checkline">
+        <input id="mcp-annotate" type="checkbox" onchange="renderMcpSnippet()">
+        Allow LLM to flag tax expenses &amp; merchant rules (<code>--allow-annotations</code> — raw bank data stays 100% immutable)
+      </label>
+      <pre id="mcp-json" style="margin-top:12px;"></pre>
       <div class="actions">
         <button class="btn secondary small" onclick="copyText('mcp-json')">Copy MCP JSON</button>
       </div>
     </div>
 
     <div class="card">
-      <h2>Step 6b · Optional Export (CSV or Google Sheets for Mobile)</h2>
+      <h2>Step 7b · Optional Export (Local CSV or Free Google Sheets for Mobile)</h2>
       <p class="hint">
-        Defaults to aggregated summary tabs only (<code>data_overview</code>, <code>data_balances</code>,
-        <code>data_cashflow</code>, <code>data_depot_*</code>) — no individual transaction text unless you enable full export.
+        Export clean tabs locally as CSV — or opt into syncing to your own private Google Sheet (100% free via Google Sheets API) so you can view everything or plug in ChatGPT from your phone.
       </p>
+      <div class="safe-note">
+        <strong>Non-destructive:</strong> MoneyVault only ever updates <code>data_*</code> tabs. Your own dashboards, notes, and formulas stay 100% untouched.
+      </div>
+      <div id="gsheets-status-line" style="margin-bottom:10px;"></div>
       <div class="row">
         <div>
           <label for="export-out-dir">Local CSV output folder (optional)</label>
@@ -360,27 +500,34 @@ UI_HTML = r"""<!doctype html>
         </div>
         <div>
           <label for="export-sheet-id">Google Spreadsheet ID (optional)</label>
-          <input id="export-sheet-id" type="text" placeholder="leave empty for local CSV only" oninput="loadAutomation()">
+          <input id="export-sheet-id" type="text" placeholder="the ID after /d/ in your Sheet URL" oninput="loadAutomation()">
         </div>
       </div>
-      <label for="export-creds">Google Service Account JSON path (only for Google Sheets, mode 600)</label>
+      <label for="export-creds">Google Service Account JSON path (for Google Sheets, mode 600)</label>
       <input id="export-creds" type="text" placeholder="~/.config/moneyvault/google-service-account.json">
       <label class="checkline">
-        <input id="export-full" type="checkbox" onchange="loadAutomation()">
-        Also export cleaned individual transactions (<code>data_transactions</code>)
+        <input id="export-full" type="checkbox" checked onchange="loadAutomation()">
+        Include <code>data_transactions</code> tab (with merchant aliases, tax flags, receipt summaries &amp; clickable Gmail links)
+      </label>
+      <label class="checkline">
+        <input id="export-ipv4" type="checkbox">
+        Use IPv4 only for Google Sheets (recommended on networks with slow IPv6)
       </label>
       <label class="checkline">
         <input id="export-cloud-consent" type="checkbox">
-        Explicit consent: upload selected tabs to Google Sheets (required when Spreadsheet ID is set)
+        Explicit consent: allow uploading selected <code>data_*</code> tabs to this Google Sheet
       </label>
       <div class="actions">
-        <button class="btn" onclick="runExport()">Run export</button>
+        <button class="btn" onclick="saveGsheetsConfig()">Save Auto-Export to config.json</button>
+        <button class="btn secondary" onclick="runExport()">Run export now</button>
       </div>
     </div>
 
     <div class="card">
-      <h2>Step 6c · Background Sync (Linux, macOS, WSL)</h2>
-      <p class="hint">Pick your OS — all paths are pre-filled dynamically for this machine.</p>
+      <h2>Step 7c · Automatic Daily Sync (Linux, macOS, WSL)</h2>
+      <p class="hint">
+        Once your banks, email receipts, and optional Google Sheets are saved in <code>config.json</code>, a single <code>scripts/sync.py</code> command keeps everything fresh every morning — no custom wrapper scripts needed.
+      </p>
       <div class="actions" style="margin-top:0; margin-bottom:12px;">
         <button class="btn secondary small" onclick="showAutoTab('linux_systemd')">Linux (systemd)</button>
         <button class="btn secondary small" onclick="showAutoTab('macos_launchd')">macOS (launchd)</button>
@@ -430,6 +577,23 @@ async function api(path, method, body) {
   return data;
 }
 
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+}
+
+function renderMcpSnippet() {
+  if (!currentStatus || !currentStatus.mcp_snippet) return;
+  const snippet = JSON.parse(JSON.stringify(currentStatus.mcp_snippet));
+  const args = snippet.mcpServers.moneyvault.args;
+  if (document.getElementById("mcp-redact").checked) {
+    args.push("--redact");
+  }
+  if (document.getElementById("mcp-annotate").checked) {
+    args.push("--allow-annotations");
+  }
+  document.getElementById("mcp-json").textContent = JSON.stringify(snippet, null, 2);
+}
+
 function renderStatus(s) {
   currentStatus = s;
   document.getElementById("os-badge").textContent = "OS: " + (s.os || "?");
@@ -437,6 +601,7 @@ function renderStatus(s) {
   const bankTx = s.warehouse.bank_providers.reduce((acc, p) => acc + (p.booked_tx_count || 0), 0);
   const depotEv = s.warehouse.depot_providers.reduce((acc, p) => acc + (p.event_count || 0), 0);
   const activeSessions = s.sync_plans.filter(p => p.ready_noninteractive).length;
+  const emailInfo = s.email || {};
 
   document.getElementById("status-cards").innerHTML = `
     <div class="stat-box">
@@ -450,14 +615,19 @@ function renderStatus(s) {
       <span class="pill ${activeSessions > 0 ? "" : "muted"}">${escapeHtml(s.banks.join(", ") || "none yet")}</span>
     </div>
     <div class="stat-box">
+      <div class="stat-title">Email Receipts</div>
+      <div class="stat-val">${emailInfo.enabled ? "Active" : "Optional"}</div>
+      <span class="pill ${emailInfo.enabled ? "" : "muted"}">${emailInfo.receipt_count || 0} receipts · ${emailInfo.linked_count || 0} linked</span>
+    </div>
+    <div class="stat-box">
       <div class="stat-title">DuckDB Warehouse</div>
       <div class="stat-val">${bankTx} + ${depotEv}</div>
       <span class="pill ${s.warehouse.exists ? "" : "muted"}">${bankTx} bank · ${depotEv} depot</span>
     </div>
     <div class="stat-box">
-      <div class="stat-title">Google Sheets (Opt-in)</div>
-      <div class="stat-val">${s.gsheets.gspread_installed ? "Ready" : "Optional"}</div>
-      <span class="pill muted">${s.gsheets.credentials_exists ? "Key found" : "Not configured"}</span>
+      <div class="stat-title">Google Sheets</div>
+      <div class="stat-val">${s.gsheets.auto_enabled ? "Auto-Sync" : "Optional"}</div>
+      <span class="pill ${s.gsheets.auto_enabled ? "" : "muted"}">${s.gsheets.credentials_exists ? "Service key found" : "Not configured"}</span>
     </div>
   `;
 
@@ -487,14 +657,47 @@ function renderStatus(s) {
     </tr>`;
   }).join("") : '<tr><td colspan="5" style="color:var(--muted);">No banks configured yet (Step 3).</td></tr>';
 
-  document.getElementById("mcp-json").textContent = JSON.stringify(s.mcp_snippet, null, 2);
+  // Email panel state
+  const emailBadge = emailInfo.credentials_exists
+    ? (emailInfo.enabled
+      ? '<span class="pill">Read-only IMAP configured &amp; active (' + escapeHtml(emailInfo.provider || "IMAP") + ')</span>'
+      : '<span class="pill muted">Credentials saved (daily sync paused)</span>')
+    : '<span class="pill muted">Not configured yet (optional)</span>';
+  document.getElementById("email-status-line").innerHTML = emailBadge;
+  const provSel = document.getElementById("email-provider");
+  const knownProviders = Array.from(provSel.options).map(o => o.value);
+  provSel.value = knownProviders.includes(emailInfo.provider) ? emailInfo.provider : "Custom";
+  document.getElementById("email-host").value = emailInfo.host || "imap.gmail.com";
+  document.getElementById("email-port").value = emailInfo.port || 993;
+  document.getElementById("email-days").value = emailInfo.days !== undefined ? emailInfo.days : 90;
+  document.getElementById("email-enabled").checked = emailInfo.credentials_exists ? Boolean(emailInfo.enabled) : true;
+  document.getElementById("email-save-pdf").checked = emailInfo.save_attachments !== false;
+  document.getElementById("email-ipv4").checked = Boolean(emailInfo.ipv4);
+
+  // LLM & Export panel state
+  renderMcpSnippet();
+  document.getElementById("gsheets-status-line").innerHTML = s.gsheets.auto_enabled
+    ? '<span class="pill">Automatic Google Sheets sync is enabled in config.json.</span>'
+    : '<span class="pill muted">Auto-export is off (local DuckDB only).</span>';
+  if (!document.getElementById("export-sheet-id").value && s.gsheets.spreadsheet_id) {
+    document.getElementById("export-sheet-id").value = s.gsheets.spreadsheet_id;
+  }
   if (!document.getElementById("export-creds").value && s.gsheets.default_credentials_path) {
     document.getElementById("export-creds").value = s.gsheets.default_credentials_path;
   }
+  document.getElementById("export-full").checked = s.gsheets.full !== false;
+  document.getElementById("export-ipv4").checked = Boolean(s.gsheets.ipv4);
 }
 
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+function applyEmailPreset() {
+  const prov = document.getElementById("email-provider").value;
+  const presets = (currentStatus && currentStatus.email && currentStatus.email.presets) || {};
+  if (presets[prov]) {
+    document.getElementById("email-host").value = presets[prov].host;
+    document.getElementById("email-port").value = presets[prov].port;
+  }
+  const tip = document.getElementById("email-provider-tip");
+  tip.style.display = prov === "Gmail" ? "block" : "none";
 }
 
 function renderBanksTable() {
@@ -557,7 +760,44 @@ async function saveBanks() {
       country: document.getElementById("default-country").value,
       banks: editableBanks
     });
-    showBanner("Bank list saved.", "ok");
+    showBanner("Bank list saved (existing email & export settings preserved).", "ok");
+    await refreshStatus();
+  } catch (e) { showBanner(e.message, "err"); }
+}
+
+async function saveEmailConfig() {
+  try {
+    const prov = document.getElementById("email-provider").value;
+    await api("/api/config/email", "POST", {
+      enabled: document.getElementById("email-enabled").checked,
+      provider: prov === "Custom" ? "IMAP" : prov,
+      host: document.getElementById("email-host").value,
+      port: Number(document.getElementById("email-port").value || 993),
+      folder: prov === "Gmail" ? "auto" : "INBOX",
+      days: Number(document.getElementById("email-days").value || 90),
+      save_attachments: document.getElementById("email-save-pdf").checked,
+      ipv4: document.getElementById("email-ipv4").checked,
+      email_user: document.getElementById("email-user").value,
+      app_password: document.getElementById("email-password").value
+    });
+    document.getElementById("email-password").value = "";
+    showBanner("Email receipt settings saved securely (imap.env mode 600).", "ok");
+    await refreshStatus();
+  } catch (e) { showBanner(e.message, "err"); }
+}
+
+async function syncEmailNow() {
+  try {
+    showBanner("Fetching finance receipts read-only & matching against transactions...", "warn");
+    const res = await api("/api/email/sync-now", "POST", {});
+    const imp = res.import || {};
+    const mat = res.context_matching || {};
+    showBanner(
+      "Receipts synced: " + (imp.processed || 0) + " emails, " +
+      (imp.attachments_saved || 0) + " PDFs archived, " +
+      (mat.links_created || 0) + " transaction links matched.",
+      "ok"
+    );
     await refreshStatus();
   } catch (e) { showBanner(e.message, "err"); }
 }
@@ -660,6 +900,26 @@ async function importTradeRepublic() {
   } catch (e) { showBanner(e.message, "err"); }
 }
 
+async function saveGsheetsConfig() {
+  try {
+    const sid = document.getElementById("export-sheet-id").value.trim();
+    await api("/api/config/gsheets", "POST", {
+      enabled: Boolean(sid),
+      spreadsheet_id: sid,
+      credentials_path: document.getElementById("export-creds").value,
+      full: document.getElementById("export-full").checked,
+      ipv4: document.getElementById("export-ipv4").checked,
+      yes_cloud_export: document.getElementById("export-cloud-consent").checked
+    });
+    showBanner(
+      sid ? "Google Sheets auto-export saved to config.json (runs automatically inside scripts/sync.py)."
+          : "Google Sheets auto-export disabled in config.json.",
+      "ok"
+    );
+    await refreshStatus();
+  } catch (e) { showBanner(e.message, "err"); }
+}
+
 async function runExport() {
   try {
     const res = await api("/api/export", "POST", {
@@ -667,6 +927,7 @@ async function runExport() {
       spreadsheet_id: document.getElementById("export-sheet-id").value,
       credentials_path: document.getElementById("export-creds").value,
       full: document.getElementById("export-full").checked,
+      ipv4: document.getElementById("export-ipv4").checked,
       yes_cloud_export: document.getElementById("export-cloud-consent").checked
     });
     showBanner("Export completed (" + res.mode + "): " + Object.keys(res.tabs).join(", "), "ok");

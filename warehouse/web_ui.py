@@ -22,8 +22,10 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 import bankimport as bi  # noqa: E402
+from connectors.gmail import ingest_email_records, match_receipt_context  # noqa: E402
+from connectors.imap_mail import fetch_imap_messages  # noqa: E402
 from connectors.trade_republic import ingest_trade_republic_csv  # noqa: E402
-from warehouse.config import ConfigError, configured_banks, resolve_bank_config  # noqa: E402
+from warehouse.config import ConfigError, configured_banks, load_user_config, resolve_bank_config  # noqa: E402
 from warehouse.export import ExportError, run_export  # noqa: E402
 from warehouse.ingest import WarehouseError, ingest_imports_dir, open_warehouse  # noqa: E402
 from warehouse.matching import run_matching  # noqa: E402
@@ -31,7 +33,9 @@ from warehouse.setup_wizard import (  # noqa: E402
     SetupError,
     collect_status,
     generate_automation_snippets,
+    save_email_config,
     save_env_config,
+    save_gsheets_config,
     save_user_config,
 )
 from warehouse.sync import DEFAULT_OVERLAP_DAYS, DEFAULT_START_DATE, plan_sync  # noqa: E402
@@ -171,9 +175,43 @@ class LocalFinanceUIState:
         try:
             ing = ingest_imports_dir(con, self.base_dir / "imports") if (self.base_dir / "imports").is_dir() else {}
             mat = run_matching(con)
+            ctx = (
+                match_receipt_context(con)
+                if con.execute("SELECT COUNT(*) FROM normalized.receipt_context").fetchone()[0] > 0
+                else {}
+            )
         finally:
             con.close()
-        return {"ingest": ing, "matching": mat}
+        return {"ingest": ing, "matching": mat, "context_matching": ctx}
+
+    def run_email_sync_now(self) -> dict:
+        cfg = load_user_config(self.base_dir)["email"]
+        cred_path = Path(cfg["credentials"])
+        if not cred_path.is_file():
+            raise SetupError("Please save your email address and App Password first.")
+        records = fetch_imap_messages(
+            host=cfg["host"],
+            port=cfg["port"],
+            folder=cfg["folder"],
+            credentials_path=cred_path,
+            newer_than_days=(cfg["days"] if cfg["days"] > 0 else None),
+            max_results=cfg["max_results"],
+            timeout=cfg["timeout"],
+            ipv4_only=cfg["ipv4"],
+        )
+        con = open_warehouse(str(self.db_path))
+        try:
+            ing = ingest_email_records(
+                con,
+                records,
+                provider=cfg["provider"],
+                source_ref=f"imap_ui:{cfg['host']}:{cfg['days']}d",
+                receipts_dir=(Path(cfg["receipts_dir"]) if cfg["save_attachments"] else None),
+            )
+            ctx = match_receipt_context(con)
+        finally:
+            con.close()
+        return {"import": ing, "context_matching": ctx}
 
     def run_live_sync(self) -> dict:
         con = open_warehouse(str(self.db_path))
@@ -334,6 +372,37 @@ def make_handler(state: LocalFinanceUIState):
                         country=body.get("country") or "DE",
                     )
                     return self._send_json(200, res)
+                if parsed.path == "/api/config/email":
+                    res = save_email_config(
+                        state.base_dir,
+                        enabled=bool(body.get("enabled", True)),
+                        provider=body.get("provider") or "Gmail",
+                        host=body.get("host") or "",
+                        port=body.get("port", 993),
+                        folder=body.get("folder") or "auto",
+                        days=body.get("days", 90),
+                        save_attachments=bool(body.get("save_attachments", True)),
+                        ipv4=bool(body.get("ipv4", False)),
+                        email_user=body.get("email_user") or "",
+                        app_password=body.get("app_password") or "",
+                    )
+                    return self._send_json(200, res)
+                if parsed.path == "/api/email/sync-now":
+                    return self._send_json(200, state.run_email_sync_now())
+                if parsed.path == "/api/config/gsheets":
+                    if body.get("enabled") and not body.get("yes_cloud_export"):
+                        raise ExportError("Please check the explicit cloud export consent box first.")
+                    res = save_gsheets_config(
+                        state.repo_root,
+                        state.base_dir,
+                        enabled=bool(body.get("enabled", False)),
+                        spreadsheet_id=body.get("spreadsheet_id") or "",
+                        credentials_path=body.get("credentials_path") or "",
+                        full=bool(body.get("full", True)),
+                        ipv4=bool(body.get("ipv4", False)),
+                        timeout=body.get("timeout", 30),
+                    )
+                    return self._send_json(200, res)
                 if parsed.path == "/api/banks/discover":
                     return self._send_json(
                         200, state.discover_banks(body.get("country") or "DE", body.get("query") or "")
@@ -382,6 +451,7 @@ def make_handler(state: LocalFinanceUIState):
                         spreadsheet_id=sid,
                         credentials_path=creds if sid else None,
                         include_transactions=bool(body.get("full")),
+                        ipv4_only=bool(body.get("ipv4", False)),
                     )
                     return self._send_json(200, res)
                 return self._send_json(404, {"error": "Endpoint not found."})

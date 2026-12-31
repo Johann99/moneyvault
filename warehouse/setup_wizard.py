@@ -19,6 +19,7 @@ from warehouse.config import (
     DEFAULT_COUNTRY,
     DEFAULT_LANGUAGE,
     DEFAULT_PSU_TYPE,
+    VALID_HOST_RE,
     bank_slug,
     configured_banks,
     load_user_config,
@@ -137,6 +138,28 @@ def save_env_config(repo_root: Path, app_id: str, key_path: str, fix_key_perms: 
     return check_env_status(repo_root)
 
 
+IMAP_PROVIDER_PRESETS: Dict[str, Dict[str, Any]] = {
+    "Gmail": {"host": "imap.gmail.com", "port": 993, "folder": "auto"},
+    "iCloud": {"host": "imap.mail.me.com", "port": 993, "folder": "INBOX"},
+    "GMX": {"host": "imap.gmx.net", "port": 993, "folder": "INBOX"},
+    "Web.de": {"host": "imap.web.de", "port": 993, "folder": "INBOX"},
+    "Posteo": {"host": "posteo.de", "port": 993, "folder": "INBOX"},
+    "Mailbox.org": {"host": "imap.mailbox.org", "port": 993, "folder": "INBOX"},
+    "Fastmail": {"host": "imap.fastmail.com", "port": 993, "folder": "INBOX"},
+}
+
+
+def _read_raw_config(base_dir: Path) -> Dict[str, Any]:
+    cfg_path = base_dir / "config.json"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cfg_path.read_bytes())
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
 def save_user_config(
     base_dir: Path,
     banks: List[Dict[str, Any]],
@@ -144,7 +167,7 @@ def save_user_config(
     psu_type: str = DEFAULT_PSU_TYPE,
     language: str = DEFAULT_LANGUAGE,
 ) -> Dict[str, Any]:
-    """Validates and saves ~/.config/moneyvault/config.json securely with mode 600."""
+    """Validates and saves banks in ~/.config/moneyvault/config.json (mode 600), preserving email/export settings."""
     try:
         norm_country = normalize_country(country, DEFAULT_COUNTRY)
         clean_banks: List[Dict[str, Any]] = []
@@ -170,14 +193,158 @@ def save_user_config(
     except ConfigError as exc:
         raise SetupError(str(exc)) from None
 
-    payload = {
-        "country": norm_country,
-        "psu_type": (psu_type or DEFAULT_PSU_TYPE).strip().lower(),
-        "language": (language or DEFAULT_LANGUAGE).strip().lower(),
-        "banks": clean_banks,
-    }
+    payload = _read_raw_config(base_dir)
+    payload["country"] = norm_country
+    payload["psu_type"] = (psu_type or DEFAULT_PSU_TYPE).strip().lower()
+    payload["language"] = (language or DEFAULT_LANGUAGE).strip().lower()
+    payload["banks"] = clean_banks
     _atomic_write_private(base_dir / "config.json", (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
     return load_user_config(base_dir)
+
+
+def save_email_config(
+    base_dir: Path,
+    *,
+    enabled: bool,
+    provider: str = "Gmail",
+    host: str = "imap.gmail.com",
+    port: int = 993,
+    folder: str = "auto",
+    days: int = 90,
+    save_attachments: bool = True,
+    ipv4: bool = False,
+    email_user: str = "",
+    app_password: str = "",
+) -> Dict[str, Any]:
+    """Saves read-only IMAP credentials to imap.env (mode 600) and updates config.json without exposing secrets."""
+    clean_provider = (provider or "Gmail").strip() or "Gmail"
+    preset = IMAP_PROVIDER_PRESETS.get(clean_provider)
+    clean_host = (host or (preset["host"] if preset else "imap.gmail.com")).strip().lower()
+    if not VALID_HOST_RE.fullmatch(clean_host) or "." not in clean_host:
+        raise SetupError("Please enter a valid IMAP server hostname (e.g. imap.gmail.com).")
+    try:
+        clean_port = int(port)
+        clean_days = int(days)
+    except (TypeError, ValueError) as exc:
+        raise SetupError("Port and lookback days must be valid numbers.") from exc
+    if clean_port < 1 or clean_port > 65535:
+        raise SetupError("IMAP port must be between 1 and 65535.")
+    if clean_days < 0 or clean_days > 3650:
+        raise SetupError("Lookback days must be between 0 and 3650.")
+    clean_folder = (folder or (preset["folder"] if preset else "auto")).strip() or "auto"
+
+    clean_user = (email_user or "").strip()
+    clean_pw = (app_password or "").strip()
+    if "\n" in clean_user or "\r" in clean_user or "\n" in clean_pw or "\r" in clean_pw:
+        raise SetupError("Email address and App Password must not contain line breaks.")
+
+    imap_env = base_dir / "imap.env"
+    if clean_user or clean_pw:
+        if not clean_user or not clean_pw:
+            raise SetupError("Please enter both your email address and App Password.")
+        if imap_env.is_symlink():
+            raise SetupError("Refusing to overwrite symlink imap.env.")
+        _atomic_write_private(
+            imap_env,
+            f"IMAP_USER={clean_user}\nIMAP_PASSWORD={clean_pw}\n".encode("utf-8"),
+        )
+    elif enabled and not imap_env.is_file():
+        raise SetupError("Please enter your email address and App Password before enabling email sync.")
+
+    payload = _read_raw_config(base_dir)
+    existing_email = payload.get("email") if isinstance(payload.get("email"), dict) else {}
+    existing_email.update(
+        {
+            "enabled": bool(enabled),
+            "provider": clean_provider,
+            "host": clean_host,
+            "port": clean_port,
+            "folder": clean_folder,
+            "credentials": "imap.env",
+            "days": clean_days,
+            "max_results": int(existing_email.get("max_results", 200)),
+            "save_attachments": bool(save_attachments),
+            "ipv4": bool(ipv4),
+        }
+    )
+    payload["email"] = existing_email
+    _atomic_write_private(
+        base_dir / "config.json",
+        (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+    )
+    cfg = load_user_config(base_dir)["email"]
+    return {
+        "enabled": cfg["enabled"],
+        "provider": cfg["provider"],
+        "host": cfg["host"],
+        "port": cfg["port"],
+        "folder": cfg["folder"],
+        "days": cfg["days"],
+        "save_attachments": cfg["save_attachments"],
+        "ipv4": cfg["ipv4"],
+        "credentials_exists": imap_env.is_file(),
+    }
+
+
+def save_gsheets_config(
+    repo_root: Path,
+    base_dir: Path,
+    *,
+    enabled: bool,
+    spreadsheet_id: str = "",
+    credentials_path: str = "",
+    full: bool = True,
+    ipv4: bool = False,
+    timeout: int = 30,
+) -> Dict[str, Any]:
+    """Saves declarative Google Sheets auto-export settings into config.json (mode 600)."""
+    clean_sid = (spreadsheet_id or "").strip()
+    if enabled:
+        if not clean_sid or not VALID_SPREADSHEET_ID_RE.fullmatch(clean_sid):
+            raise SetupError("Please enter a valid Google Spreadsheet ID (the part after /d/ in the URL).")
+    elif clean_sid and not VALID_SPREADSHEET_ID_RE.fullmatch(clean_sid):
+        raise SetupError("Invalid Google Spreadsheet ID format.")
+
+    cred_raw = (credentials_path or "").strip() or str(base_dir / "google-service-account.json")
+    cred_path = Path(cred_raw).expanduser()
+    if cred_path.is_symlink():
+        raise SetupError("Google Service Account JSON must not be a symlink.")
+    if _is_inside(cred_path, repo_root):
+        raise SetupError("Store the Google Service Account JSON outside this Git repository (e.g. ~/.config/moneyvault/).")
+    if enabled and not cred_path.is_file():
+        raise SetupError("Google Service Account JSON not found at the specified path.")
+    if cred_path.is_file() and os.name == "posix" and (cred_path.stat().st_mode & 0o077):
+        os.chmod(cred_path, 0o600)
+
+    try:
+        clean_timeout = int(timeout)
+    except (TypeError, ValueError) as exc:
+        raise SetupError("Timeout must be an integer (seconds).") from exc
+    if clean_timeout < 1 or clean_timeout > 300:
+        raise SetupError("Timeout must be between 1 and 300 seconds.")
+
+    # Store cleanly relative to base_dir when inside base_dir
+    try:
+        rel_cred = str(cred_path.resolve().relative_to(base_dir.resolve()))
+    except ValueError:
+        rel_cred = str(cred_path)
+
+    payload = _read_raw_config(base_dir)
+    export_block = payload.get("export") if isinstance(payload.get("export"), dict) else {}
+    export_block["google_sheets"] = {
+        "enabled": bool(enabled),
+        "spreadsheet_id": clean_sid,
+        "credentials": rel_cred,
+        "full": bool(full),
+        "timeout": clean_timeout,
+        "ipv4": bool(ipv4),
+    }
+    payload["export"] = export_block
+    _atomic_write_private(
+        base_dir / "config.json",
+        (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+    )
+    return load_user_config(base_dir)["export"]["google_sheets"]
 
 
 def mcp_config_snippet(repo_root: Path, db_path: Path) -> Dict[str, Any]:
@@ -273,7 +440,13 @@ def collect_status(repo_root: Path, base_dir: Path, db_path: Optional[Path] = No
     if env_stat["app_id_valid"]:
         app_id = str(UUID((dotenv_values(repo_root / ".env").get("ENABLE_BANKING_APP_ID") or "").strip()))
 
-    warehouse_info: Dict[str, Any] = {"exists": target_db.is_file(), "bank_providers": [], "depot_providers": [], "transaction_links": []}
+    warehouse_info: Dict[str, Any] = {
+        "exists": target_db.is_file(),
+        "bank_providers": [],
+        "depot_providers": [],
+        "transaction_links": [],
+        "receipt_context": [],
+    }
     sync_plans: List[Dict[str, Any]] = []
     con = None
     try:
@@ -283,6 +456,7 @@ def collect_status(repo_root: Path, base_dir: Path, db_path: Optional[Path] = No
             warehouse_info["bank_providers"] = ov["bank_providers"]
             warehouse_info["depot_providers"] = ov["depot_providers"]
             warehouse_info["transaction_links"] = ov["transaction_links"]
+            warehouse_info["receipt_context"] = ov.get("receipt_context") or []
         banks = configured_banks(base_dir, con)
         if con is not None:
             sync_plans = plan_sync(con, base_dir, banks, app_id=app_id)
@@ -314,6 +488,10 @@ def collect_status(repo_root: Path, base_dir: Path, db_path: Optional[Path] = No
         gspread_installed = False
 
     g_cred = base_dir / "google-service-account.json"
+    email_cfg = cfg.get("email") or {}
+    gs_cfg = (cfg.get("export") or {}).get("google_sheets") or {}
+    receipt_total = sum(int(r.get("total_count") or 0) for r in warehouse_info["receipt_context"])
+    receipt_linked = sum(int(r.get("linked_count") or 0) for r in warehouse_info["receipt_context"])
     return {
         "os": platform.system().lower(),
         "env": env_stat,
@@ -322,9 +500,28 @@ def collect_status(repo_root: Path, base_dir: Path, db_path: Optional[Path] = No
         "sync_plans": sync_plans,
         "warehouse": warehouse_info,
         "mcp_snippet": mcp_config_snippet(repo_root, target_db),
+        "email": {
+            "enabled": bool(email_cfg.get("enabled", False)),
+            "provider": email_cfg.get("provider") or "Gmail",
+            "host": email_cfg.get("host") or "imap.gmail.com",
+            "port": int(email_cfg.get("port") or 993),
+            "folder": email_cfg.get("folder") or "auto",
+            "days": int(email_cfg.get("days") if email_cfg.get("days") is not None else 90),
+            "save_attachments": bool(email_cfg.get("save_attachments", True)),
+            "ipv4": bool(email_cfg.get("ipv4", False)),
+            "credentials_exists": Path(email_cfg.get("credentials") or (base_dir / "imap.env")).is_file(),
+            "receipt_count": receipt_total,
+            "linked_count": receipt_linked,
+            "presets": IMAP_PROVIDER_PRESETS,
+        },
         "gsheets": {
             "gspread_installed": gspread_installed,
             "credentials_exists": g_cred.is_file(),
             "default_credentials_path": str(g_cred),
+            "auto_enabled": bool(gs_cfg.get("enabled", False)),
+            "spreadsheet_id": gs_cfg.get("spreadsheet_id") or "",
+            "full": bool(gs_cfg.get("full", True)),
+            "ipv4": bool(gs_cfg.get("ipv4", False)),
+            "timeout": int(gs_cfg.get("timeout") or 30),
         },
     }

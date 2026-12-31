@@ -66,11 +66,11 @@ Pick whichever feels easiest — both run 100% locally with zero extra dependenc
   .venv/bin/python scripts/setup.py
   ```
 
-The wizard walks you through 4 simple steps:
+The wizard walks you through a guided, reassuring local setup:
 1. Connect your free personal [Enable Banking AIS app](https://enablebanking.com/docs/api/linked-accounts/) (redirect URL `https://localhost:8443/callback`).
-2. Search and pick your EU banks (`~/.config/moneyvault/config.json`).
-3. Authorize read-only access (up to 180 days per consent) for your banks and PayPal, and optionally connect your Trade Republic depot.
-4. Copy your pre-filled **MCP config** for your LLM — or opt into exporting clean summary tabs to **Google Sheets** for mobile access from your phone.
+2. Search and pick your EU banks & PayPal (`~/.config/moneyvault/config.json`) and authorize read-only access (up to 180 days per consent).
+3. *(Optional, 15 sec)* Connect **read-only IMAP email receipts** (Gmail, iCloud, GMX, Web.de, Posteo, etc. via App Password) to automatically link orders, PDF invoices, and clickable Gmail links onto your transactions, plus optional Trade Republic depot CSVs.
+4. Copy your pre-filled **MCP config** for your LLM (with optional `--redact` / `--allow-annotations` toggles) — or save **automatic Google Sheets sync** into `config.json` for mobile access.
 
 ### 3. Everyday commands
 

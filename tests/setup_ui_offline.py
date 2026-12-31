@@ -117,6 +117,80 @@ def main() -> None:
                 assert banks_resp.status_code == 200
                 assert [b["name"] for b in banks_resp.json()["banks"]] == ["ING-DiBa", "PayPal"]
 
+                # E-Mail-IMAP-Setup über Web-UI (imap.env mode 600, Passwort nie im Status)
+                email_resp = client.post(
+                    "/api/config/email",
+                    headers=headers,
+                    json={
+                        "enabled": True,
+                        "provider": "Gmail",
+                        "host": "imap.gmail.com",
+                        "port": 993,
+                        "days": 90,
+                        "save_attachments": True,
+                        "ipv4": True,
+                        "email_user": "user@example.com",
+                        "app_password": "abcd efgh ijkl mnop",
+                    },
+                )
+                assert email_resp.status_code == 200
+                assert email_resp.json()["credentials_exists"] is True
+                imap_env_path = base_dir / "imap.env"
+                assert imap_env_path.is_file()
+                assert (imap_env_path.stat().st_mode & 0o077) == 0
+
+                # Google Sheets Auto-Export-Config über Web-UI (braucht Consent + Datei außerhalb Repo)
+                sa_file = base_dir / "google-service-account.json"
+                sa_file.write_text("{}\n", encoding="utf-8")
+                os.chmod(sa_file, 0o644)
+                bad_gs = client.post(
+                    "/api/config/gsheets",
+                    headers=headers,
+                    json={
+                        "enabled": True,
+                        "spreadsheet_id": "sheet-auto-1",
+                        "credentials_path": str(sa_file),
+                        "yes_cloud_export": False,
+                    },
+                )
+                assert bad_gs.status_code == 400
+                ok_gs = client.post(
+                    "/api/config/gsheets",
+                    headers=headers,
+                    json={
+                        "enabled": True,
+                        "spreadsheet_id": "sheet-auto-1",
+                        "credentials_path": str(sa_file),
+                        "full": True,
+                        "ipv4": True,
+                        "yes_cloud_export": True,
+                    },
+                )
+                assert ok_gs.status_code == 200
+                assert ok_gs.json()["enabled"] is True
+                assert (sa_file.stat().st_mode & 0o077) == 0
+
+                # Regressionstest: Erneutes Speichern der Bankenliste DARF email & export NICHT löschen!
+                banks_resp2 = client.post(
+                    "/api/config/banks",
+                    headers=headers,
+                    json={
+                        "country": "DE",
+                        "banks": [{"name": "ING-DiBa", "country": "DE"}, {"name": "C24", "country": "DE"}],
+                    },
+                )
+                assert banks_resp2.status_code == 200
+                assert banks_resp2.json()["email"]["enabled"] is True
+                assert banks_resp2.json()["export"]["google_sheets"]["spreadsheet_id"] == "sheet-auto-1"
+
+                # Status darf niemals App-Passwort oder E-Mail-Adresse aus imap.env im Klartext enthalten
+                st_after = client.get("/api/status", headers=headers)
+                assert st_after.status_code == 200
+                assert "abcd efgh" not in st_after.text
+                assert "user@example.com" not in st_after.text
+                assert st_after.json()["email"]["enabled"] is True
+                assert st_after.json()["gsheets"]["auto_enabled"] is True
+
                 # Trade-Republic-CSV über Web-UI importieren
                 tr_resp = client.post(
                     "/api/trade-republic/import",
