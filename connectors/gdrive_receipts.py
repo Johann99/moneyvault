@@ -20,6 +20,10 @@ from typing import Any, Dict, Optional, Tuple
 from warehouse.ingest import WarehouseError
 
 GDRIVE_FILE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
+# Service Accounts can only access folders explicitly shared with them, so they require
+# `drive` scope (never exposes other user files) — note that Google enforces 0-byte quota
+# for newly created Service Accounts on personal My Drive (Workspace Shared Drives or OAuth required).
+GDRIVE_SERVICE_ACCOUNT_SCOPES = ["https://www.googleapis.com/auth/drive"]
 DEFAULT_GDRIVE_TIMEOUT = 30
 VALID_DRIVE_FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
@@ -80,7 +84,7 @@ def _build_drive_service(credentials_path: Path, token_path: Optional[Path] = No
         from google.oauth2 import service_account
 
         creds = service_account.Credentials.from_service_account_file(
-            str(credentials_path), scopes=GDRIVE_FILE_SCOPES
+            str(credentials_path), scopes=GDRIVE_SERVICE_ACCOUNT_SCOPES
         )
     else:
         if token_path is None:
@@ -242,20 +246,30 @@ class GoogleDriveReceiptArchiver:
                 # Allows lightweight offline tests without googleapiclient installed
                 media = {"bytes": data, "mimetype": mime_type or "application/pdf"}
 
-            created = (
-                service.files()
-                .create(
-                    body={
-                        "name": filename,
-                        "parents": [folder_id],
-                        "appProperties": {"moneyvault_sha256": sha256},
-                    },
-                    media_body=media,
-                    fields="id, webViewLink",
-                    supportsAllDrives=True,
+            try:
+                created = (
+                    service.files()
+                    .create(
+                        body={
+                            "name": filename,
+                            "parents": [folder_id],
+                            "appProperties": {"moneyvault_sha256": sha256},
+                        },
+                        media_body=media,
+                        fields="id, webViewLink",
+                        supportsAllDrives=True,
+                    )
+                    .execute()
                 )
-                .execute()
-            )
+            except Exception as exc:
+                if "storageQuotaExceeded" in str(exc):
+                    raise WarehouseError(
+                        "Google Drive rejected the upload (storageQuotaExceeded): newly created Google "
+                        "Service Accounts have 0-byte quota on personal My Drive folders. Use a Google "
+                        "Workspace Shared Drive, Desktop OAuth credentials (--gdrive-token), or rely on "
+                        "local PDF archival (~/.config/moneyvault/receipts/) + clickable context_gmail_link."
+                    ) from None
+                raise
             fid = str(created["id"])
             url = str(created.get("webViewLink") or f"https://drive.google.com/file/d/{fid}/view")
             return fid, url

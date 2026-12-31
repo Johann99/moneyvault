@@ -102,8 +102,9 @@ On a headless server (e.g. Linux homelab), authorize once on your laptop to gene
 Want every matched PDF invoice cleanly filed in Google Drive (`<Your Folder>/<YYYY>/<date>_<merchant>_<filename>.pdf`) with a clickable **`context_gdrive_links`** column right inside your DuckDB warehouse and `data_transactions` Google Sheet?
 
 1. Create a folder in Google Drive (e.g. `MoneyVault Receipts`) and copy its **Folder ID** from the URL (`https://drive.google.com/drive/folders/<FOLDER_ID>`).
-2. **Share that single folder** (Editor) with the same Google Service Account email you already use for Google Sheets (`~/.config/moneyvault/google-service-account.json`, mode `0600`) — or pass a Desktop OAuth client with `--gdrive-token`.
-   - MoneyVault requests strictly the least-privilege **`https://www.googleapis.com/auth/drive.file`** scope (it can only touch files it uploads itself, never read your other Drive files).
+2. **Authentication note (Google Drive quota):**
+   - **Google Workspace Shared Drives**: Share the folder (Editor) with your Service Account (`~/.config/moneyvault/google-service-account.json`, mode `0600`).
+   - **Personal `@gmail.com` My Drive**: Google enforces `0 Byte` storage quota on newly created Service Accounts for binary uploads to personal My Drive (even when shared). Use Desktop OAuth credentials (`--gdrive-credentials` + `--gdrive-token`, least-privilege `drive.file` scope) — or skip Drive uploads altogether and rely on local `0600` PDF archival (`~/.config/moneyvault/receipts/<YYYY>/`) + the clickable **`context_gmail_link`** already included in DuckDB and Google Sheets!
 3. Run with explicit opt-in (`--yes-cloud-upload`):
 
 ```sh
