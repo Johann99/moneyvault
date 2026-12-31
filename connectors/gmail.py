@@ -21,6 +21,7 @@ from email import policy as email_policy
 from email.utils import parseaddr, parsedate_to_datetime
 import hashlib
 import html
+import io
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,15 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import duckdb
 
 from warehouse.ingest import WarehouseError
+
+RECEIPT_ATTACHMENT_MIME_TYPES = {
+    "application/pdf",
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+}
+RECEIPT_ATTACHMENT_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".webp"}
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024  # 20 MB safety guard
 
 GMAIL_READONLY_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 DEFAULT_GMAIL_QUERY = (
@@ -425,8 +435,127 @@ def _extract_items_summary(record: Dict[str, Any], subject: str, body_multiline:
     return None
 
 
+def extract_pdf_text(pdf_bytes: bytes, max_pages: int = 6, max_chars: int = 8000) -> str:
+    """Optionally extracts text from PDF bytes using pypdf if installed; returns '' otherwise."""
+    if not pdf_bytes:
+        return ""
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return ""
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        chunks: List[str] = []
+        total = 0
+        for page in reader.pages[:max_pages]:
+            txt = page.extract_text() or ""
+            if txt:
+                chunks.append(txt)
+                total += len(txt)
+                if total >= max_chars:
+                    break
+        return "\n".join(chunks)[:max_chars].strip()
+    except Exception:
+        return ""
+
+
+def _is_receipt_attachment(filename: str, mime_type: str) -> bool:
+    cleaned_name = (filename or "").strip()
+    if not cleaned_name:
+        return False
+    suffix = Path(cleaned_name).suffix.lower()
+    mime = (mime_type or "").strip().lower()
+    return mime in RECEIPT_ATTACHMENT_MIME_TYPES or suffix in RECEIPT_ATTACHMENT_SUFFIXES
+
+
+def _safe_filename_component(value: str, fallback: str = "receipt", max_len: int = 60) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (value or "").strip()).strip("._-")
+    if not cleaned:
+        cleaned = fallback
+    return cleaned[:max_len]
+
+
+def _normalize_attachment_item(att: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not isinstance(att, dict):
+        return None
+    raw_name = str(att.get("filename") or "").strip()
+    if not raw_name:
+        return None
+    filename = Path(raw_name).name  # strip any directory components (path-traversal guard)
+    mime_type = str(att.get("mime_type") or att.get("mimeType") or "").strip().lower() or None
+    data_bytes: Optional[bytes] = None
+    if isinstance(att.get("data_bytes"), (bytes, bytearray)):
+        data_bytes = bytes(att["data_bytes"])
+    elif isinstance(att.get("data_b64"), str) and att["data_b64"].strip():
+        try:
+            data_bytes = base64.b64decode(att["data_b64"].strip())
+        except Exception:
+            data_bytes = None
+    if data_bytes is not None and len(data_bytes) > MAX_ATTACHMENT_BYTES:
+        return None
+
+    size_bytes = len(data_bytes) if data_bytes is not None else att.get("size_bytes")
+    sha256 = (
+        hashlib.sha256(data_bytes).hexdigest()
+        if data_bytes is not None
+        else (str(att.get("sha256") or "").strip() or None)
+    )
+    extracted_text = str(att.get("extracted_text") or "").strip()
+    if not extracted_text and data_bytes and (
+        (mime_type == "application/pdf") or filename.lower().endswith(".pdf")
+    ):
+        extracted_text = extract_pdf_text(data_bytes)
+
+    return {
+        "filename": filename,
+        "mime_type": mime_type,
+        "size_bytes": int(size_bytes) if size_bytes is not None else None,
+        "sha256": sha256,
+        "data_bytes": data_bytes,
+        "extracted_text": extracted_text,
+        "local_path": str(att.get("local_path") or "").strip() or None,
+        "gdrive_file_id": str(att.get("gdrive_file_id") or "").strip() or None,
+        "gdrive_url": str(att.get("gdrive_url") or "").strip() or None,
+    }
+
+
+def _archive_attachment_locally(
+    receipts_dir: Path,
+    *,
+    event_date: Optional[date],
+    merchant_hint: Optional[str],
+    att: Dict[str, Any],
+) -> Optional[str]:
+    data_bytes = att.get("data_bytes")
+    if not data_bytes:
+        return att.get("local_path")
+    root = Path(receipts_dir).expanduser()
+    if root.is_symlink():
+        raise WarehouseError(f"Receipts directory must not be a symlink: {root.name}")
+    year_dir = root / (event_date.strftime("%Y") if event_date else "undated")
+    year_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix":
+        os.chmod(root, 0o700)
+        os.chmod(year_dir, 0o700)
+
+    date_prefix = event_date.isoformat() if event_date else "undated"
+    merchant_slug = _safe_filename_component(merchant_hint or "merchant", fallback="merchant", max_len=32)
+    short_sha = (att.get("sha256") or hashlib.sha256(data_bytes).hexdigest())[:8]
+    safe_orig = _safe_filename_component(att["filename"], fallback="receipt.pdf", max_len=64)
+    target = year_dir / f"{date_prefix}_{merchant_slug}_{short_sha}_{safe_orig}"
+    if target.is_symlink():
+        raise WarehouseError(f"Refusing to overwrite symlink receipt file: {target.name}")
+    if not target.exists():
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data_bytes)
+        if os.name == "posix":
+            os.chmod(target, 0o600)
+    return str(target)
+
+
 def parse_email_record(record: Dict[str, Any], provider: str = "Gmail") -> Dict[str, Any]:
-    """Parses a raw email dict into normalized receipt_context fields."""
+    """Parses a raw email dict (including optional attachments / PDF text) into normalized receipt_context fields."""
     if not isinstance(record, dict):
         raise WarehouseError("Email record must be a JSON object.")
 
@@ -435,7 +564,19 @@ def parse_email_record(record: Dict[str, Any], provider: str = "Gmail") -> Dict[
     raw_body = record.get("body_text") or record.get("body") or record.get("body_html") or ""
     body_multiline = _clean_multiline(raw_body)
     body_flat = _clean_text(body_multiline)
-    snippet = _clean_text(record.get("snippet") or body_flat[:240])[:240]
+
+    attachments: List[Dict[str, Any]] = []
+    attachment_texts: List[str] = []
+    for raw_att in record.get("attachments") or []:
+        norm_att = _normalize_attachment_item(raw_att)
+        if norm_att is not None:
+            attachments.append(norm_att)
+            if norm_att["extracted_text"]:
+                attachment_texts.append(norm_att["extracted_text"])
+
+    combined_multiline = "\n".join([p for p in [body_multiline] + attachment_texts if p]).strip()
+    combined_flat = _clean_text(combined_multiline)
+    snippet = _clean_text(record.get("snippet") or combined_flat[:240])[:240]
 
     event_date, received_at = _parse_event_date(
         record.get("received_at") or record.get("date"),
@@ -449,7 +590,7 @@ def parse_email_record(record: Dict[str, Any], provider: str = "Gmail") -> Dict[
     )
     doc_type = str(record.get("doc_type") or "").strip().lower()
     if doc_type not in {"invoice", "order", "refund", "return", "contract", "subscription", "receipt", "other"}:
-        doc_type = _classify_doc_type(subject, body_flat or snippet)
+        doc_type = _classify_doc_type(subject, combined_flat or snippet)
 
     explicit_amt = record.get("amount")
     explicit_curr = record.get("currency")
@@ -460,22 +601,28 @@ def parse_email_record(record: Dict[str, Any], provider: str = "Gmail") -> Dict[
     if explicit_curr:
         currency = _normalize_currency(str(explicit_curr)) or str(explicit_curr).strip().upper()
     if amount is None or currency is None:
-        parsed_amt, parsed_curr = _extract_amount_currency(subject, body_multiline or snippet)
+        parsed_amt, parsed_curr = _extract_amount_currency(subject, combined_multiline or snippet)
         if amount is None:
             amount = parsed_amt
         if currency is None:
             currency = parsed_curr
 
     order_id = _clean_text(record.get("order_id") or "") or _extract_order_id(
-        subject, body_multiline or snippet
+        subject, combined_multiline or snippet
     )
-    items_summary = _extract_items_summary(record, subject, body_multiline)
+    items_summary = _extract_items_summary(record, subject, combined_multiline)
 
     message_id = str(record.get("message_id") or record.get("id") or "").strip()
+    is_synth_id = False
     if not message_id:
+        is_synth_id = True
         fallback_basis = f"{provider}|{received_at or ''}|{sender_email or raw_sender}|{subject}|{amount or ''}|{order_id or ''}"
         message_id = "synth-" + hashlib.sha256(fallback_basis.encode("utf-8")).hexdigest()[:24]
     thread_id = str(record.get("thread_id") or record.get("threadId") or "").strip() or None
+
+    gmail_link = str(record.get("gmail_link") or "").strip() or None
+    if gmail_link is None and provider.lower() == "gmail" and not is_synth_id:
+        gmail_link = f"https://mail.google.com/mail/u/0/#all/{message_id}"
 
     context_id = hashlib.sha256(f"{provider}|{message_id}".encode("utf-8")).hexdigest()
     hash_basis = json.dumps(
@@ -490,6 +637,7 @@ def parse_email_record(record: Dict[str, Any], provider: str = "Gmail") -> Dict[
             "order_id": order_id,
             "items_summary": items_summary,
             "snippet": snippet,
+            "gmail_link": gmail_link,
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -515,21 +663,35 @@ def parse_email_record(record: Dict[str, Any], provider: str = "Gmail") -> Dict[
         "order_id": order_id,
         "items_summary": items_summary,
         "snippet": snippet or None,
+        "gmail_link": gmail_link,
         "content_hash": content_hash,
+        "attachments": attachments,
     }
 
 
 def parse_eml_bytes(raw_bytes: bytes, fallback_id: Optional[str] = None) -> Dict[str, Any]:
-    """Parses RFC 5322 .eml bytes into a raw email record dictionary."""
+    """Parses RFC 5322 .eml bytes (including PDF/image receipt attachments) into a raw email record."""
     msg = email.message_from_bytes(raw_bytes, policy=email_policy.default)
     plain_parts: List[str] = []
     html_parts: List[str] = []
+    attachments: List[Dict[str, Any]] = []
     if msg.is_multipart():
         for part in msg.walk():
             disposition = (part.get_content_disposition() or "").lower()
-            if disposition == "attachment":
-                continue
+            filename = part.get_filename()
             ctype = (part.get_content_type() or "").lower()
+            if disposition == "attachment" or (filename and _is_receipt_attachment(filename, ctype)):
+                if filename and _is_receipt_attachment(filename, ctype):
+                    att_bytes = part.get_payload(decode=True) or b""
+                    if att_bytes and len(att_bytes) <= MAX_ATTACHMENT_BYTES:
+                        attachments.append(
+                            {
+                                "filename": filename,
+                                "mime_type": ctype,
+                                "data_bytes": att_bytes,
+                            }
+                        )
+                continue
             if ctype == "text/plain":
                 try:
                     plain_parts.append(part.get_content())
@@ -559,7 +721,7 @@ def parse_eml_bytes(raw_bytes: bytes, fallback_id: Optional[str] = None) -> Dict
     if not msg_id:
         msg_id = fallback_id or hashlib.sha256(raw_bytes).hexdigest()[:24]
 
-    return {
+    rec: Dict[str, Any] = {
         "message_id": msg_id,
         "thread_id": str(msg.get("Thread-Index") or msg.get("In-Reply-To") or "").strip().strip("<>") or None,
         "date": str(msg.get("Date") or "").strip() or None,
@@ -567,6 +729,25 @@ def parse_eml_bytes(raw_bytes: bytes, fallback_id: Optional[str] = None) -> Dict
         "subject": str(msg.get("Subject") or "").strip(),
         "body_text": body_text,
     }
+    if attachments:
+        rec["attachments"] = attachments
+    return rec
+
+
+def _strip_binary_for_raw_json(raw_rec: Dict[str, Any]) -> Dict[str, Any]:
+    if not raw_rec.get("attachments"):
+        return raw_rec
+    copy_rec = dict(raw_rec)
+    sanitized_atts = []
+    for att in raw_rec.get("attachments") or []:
+        if not isinstance(att, dict):
+            continue
+        meta = {k: v for k, v in att.items() if k not in ("data_bytes", "data_b64")}
+        if isinstance(att.get("data_bytes"), (bytes, bytearray)):
+            meta.setdefault("size_bytes", len(att["data_bytes"]))
+        sanitized_atts.append(meta)
+    copy_rec["attachments"] = sanitized_atts
+    return copy_rec
 
 
 def ingest_email_records(
@@ -574,20 +755,24 @@ def ingest_email_records(
     records: Iterable[Dict[str, Any]],
     provider: str = "Gmail",
     source_ref: str = "local",
+    receipts_dir: Optional[Path] = None,
+    gdrive_archiver: Any = None,
 ) -> Dict[str, Any]:
-    """Idempotently ingests email records into raw.email_messages and normalized.receipt_context."""
+    """Idempotently ingests email records and optional receipt attachments into DuckDB (+ local/Drive archive)."""
     now = datetime.now(timezone.utc)
     processed = 0
     inserted = 0
     updated = 0
     unchanged = 0
+    attachments_saved = 0
+    gdrive_uploaded = 0
 
     con.begin()
     try:
         for raw_rec in records:
             processed += 1
             parsed = parse_email_record(raw_rec, provider=provider)
-            payload_json = json.dumps(raw_rec, ensure_ascii=False, default=str)
+            payload_json = json.dumps(_strip_binary_for_raw_json(raw_rec), ensure_ascii=False, default=str)
 
             con.execute(
                 """
@@ -630,9 +815,9 @@ def ingest_email_records(
                     INSERT INTO normalized.receipt_context (
                         context_id, provider, message_id, thread_id, event_date, received_at,
                         sender_name, sender_email, sender_domain, subject, doc_type, merchant_hint,
-                        amount, currency, order_id, items_summary, snippet, content_hash,
+                        amount, currency, order_id, items_summary, snippet, gmail_link, content_hash,
                         first_seen_at, last_seen_at, version_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                     """,
                     [
                         parsed["context_id"],
@@ -652,6 +837,7 @@ def ingest_email_records(
                         parsed["order_id"],
                         parsed["items_summary"],
                         parsed["snippet"],
+                        parsed["gmail_link"],
                         parsed["content_hash"],
                         now,
                         now,
@@ -671,7 +857,7 @@ def ingest_email_records(
                     SET thread_id = ?, event_date = ?, received_at = ?, sender_name = ?,
                         sender_email = ?, sender_domain = ?, subject = ?, doc_type = ?,
                         merchant_hint = ?, amount = ?, currency = ?, order_id = ?,
-                        items_summary = ?, snippet = ?, content_hash = ?,
+                        items_summary = ?, snippet = ?, gmail_link = ?, content_hash = ?,
                         last_seen_at = ?, version_count = ?
                     WHERE context_id = ?
                     """,
@@ -690,6 +876,7 @@ def ingest_email_records(
                         parsed["order_id"],
                         parsed["items_summary"],
                         parsed["snippet"],
+                        parsed["gmail_link"],
                         parsed["content_hash"],
                         now,
                         int(existing[1]) + 1,
@@ -697,6 +884,76 @@ def ingest_email_records(
                     ],
                 )
                 updated += 1
+
+            for att in parsed["attachments"]:
+                att_key = hashlib.sha256(
+                    f"{parsed['context_id']}|{att['filename']}|{att['sha256'] or ''}".encode("utf-8")
+                ).hexdigest()
+                existing_att = con.execute(
+                    "SELECT local_path, gdrive_file_id, gdrive_url FROM normalized.receipt_attachments WHERE attachment_key = ?",
+                    [att_key],
+                ).fetchone()
+
+                local_path = att["local_path"] or (existing_att[0] if existing_att else None)
+                if receipts_dir is not None and att["data_bytes"] is not None:
+                    local_path = _archive_attachment_locally(
+                        receipts_dir,
+                        event_date=parsed["event_date"],
+                        merchant_hint=parsed["merchant_hint"],
+                        att=att,
+                    )
+
+                gdrive_file_id = att["gdrive_file_id"] or (existing_att[1] if existing_att else None)
+                gdrive_url = att["gdrive_url"] or (existing_att[2] if existing_att else None)
+                if (
+                    gdrive_archiver is not None
+                    and not gdrive_file_id
+                    and att["data_bytes"] is not None
+                ):
+                    year_str = parsed["event_date"].strftime("%Y") if parsed["event_date"] else "undated"
+                    date_prefix = parsed["event_date"].isoformat() if parsed["event_date"] else "undated"
+                    merchant_slug = _safe_filename_component(
+                        parsed["merchant_hint"] or "receipt", fallback="receipt", max_len=32
+                    )
+                    drive_name = f"{date_prefix}_{merchant_slug}_{_safe_filename_component(att['filename'], max_len=64)}"
+                    gdrive_file_id, gdrive_url = gdrive_archiver.upload_receipt(
+                        filename=drive_name,
+                        data=att["data_bytes"],
+                        mime_type=att["mime_type"] or "application/pdf",
+                        sha256=att["sha256"] or hashlib.sha256(att["data_bytes"]).hexdigest(),
+                        year=year_str,
+                    )
+                    gdrive_uploaded += 1
+
+                text_snippet = _clean_text(att["extracted_text"])[:400] or None
+                con.execute(
+                    """
+                    INSERT INTO normalized.receipt_attachments (
+                        attachment_key, context_id, filename, mime_type, size_bytes, sha256,
+                        local_path, gdrive_file_id, gdrive_url, extracted_text_snippet, ingested_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (attachment_key) DO UPDATE SET
+                        local_path = COALESCE(EXCLUDED.local_path, normalized.receipt_attachments.local_path),
+                        gdrive_file_id = COALESCE(EXCLUDED.gdrive_file_id, normalized.receipt_attachments.gdrive_file_id),
+                        gdrive_url = COALESCE(EXCLUDED.gdrive_url, normalized.receipt_attachments.gdrive_url),
+                        extracted_text_snippet = COALESCE(EXCLUDED.extracted_text_snippet, normalized.receipt_attachments.extracted_text_snippet),
+                        ingested_at = EXCLUDED.ingested_at
+                    """,
+                    [
+                        att_key,
+                        parsed["context_id"],
+                        att["filename"],
+                        att["mime_type"],
+                        att["size_bytes"],
+                        att["sha256"],
+                        local_path,
+                        gdrive_file_id,
+                        gdrive_url,
+                        text_snippet,
+                        now,
+                    ],
+                )
+                attachments_saved += 1
         con.commit()
     except Exception:
         con.rollback()
@@ -708,6 +965,8 @@ def ingest_email_records(
         "inserted": inserted,
         "updated": updated,
         "unchanged": unchanged,
+        "attachments_saved": attachments_saved,
+        "gdrive_uploaded": gdrive_uploaded,
     }
 
 
@@ -748,6 +1007,8 @@ def ingest_email_file(
     con: duckdb.DuckDBPyConnection,
     path: Path,
     provider: str = "EmailFile",
+    receipts_dir: Optional[Path] = None,
+    gdrive_archiver: Any = None,
 ) -> Dict[str, Any]:
     """Ingests local .json, .jsonl, .eml file or a directory of email files (100% offline)."""
     target = Path(path).expanduser()
@@ -768,7 +1029,14 @@ def ingest_email_file(
         records = _load_records_from_path(target)
         source_ref = target.name
 
-    return ingest_email_records(con, records, provider=provider, source_ref=source_ref)
+    return ingest_email_records(
+        con,
+        records,
+        provider=provider,
+        source_ref=source_ref,
+        receipts_dir=receipts_dir,
+        gdrive_archiver=gdrive_archiver,
+    )
 
 
 def _tokenize_merchant(text: Optional[str]) -> Set[str]:
@@ -1048,14 +1316,18 @@ def _write_private_json(path: Path, content: str) -> None:
     tmp_path.replace(path)
 
 
-def _decode_gmail_b64(data: Optional[str]) -> str:
+def _decode_gmail_b64_bytes(data: Optional[str]) -> bytes:
     if not data:
-        return ""
+        return b""
     padded = data + "=" * (-len(data) % 4)
     try:
-        return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="replace")
+        return base64.urlsafe_b64decode(padded.encode("ascii"))
     except Exception:
-        return ""
+        return b""
+
+
+def _decode_gmail_b64(data: Optional[str]) -> str:
+    return _decode_gmail_b64_bytes(data).decode("utf-8", errors="replace")
 
 
 def _extract_gmail_payload_body(payload: Dict[str, Any]) -> str:
@@ -1081,15 +1353,59 @@ def _extract_gmail_payload_body(payload: Dict[str, Any]) -> str:
     return _decode_gmail_b64((payload.get("body") or {}).get("data"))
 
 
-def _gmail_message_to_record(msg: Dict[str, Any]) -> Dict[str, Any]:
+def _extract_gmail_attachments(
+    service: Any, message_id: str, payload: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    found: List[Dict[str, Any]] = []
+
+    def _walk(part: Dict[str, Any]) -> None:
+        filename = str(part.get("filename") or "").strip()
+        mime = (part.get("mimeType") or "").lower()
+        body = part.get("body") or {}
+        if filename and _is_receipt_attachment(filename, mime):
+            raw_bytes = b""
+            if body.get("data"):
+                raw_bytes = _decode_gmail_b64_bytes(body["data"])
+            elif body.get("attachmentId") and service is not None:
+                att_resp = (
+                    service.users()
+                    .messages()
+                    .attachments()
+                    .get(userId="me", messageId=message_id, id=body["attachmentId"])
+                    .execute()
+                )
+                raw_bytes = _decode_gmail_b64_bytes((att_resp or {}).get("data"))
+            if raw_bytes and len(raw_bytes) <= MAX_ATTACHMENT_BYTES:
+                found.append(
+                    {
+                        "filename": filename,
+                        "mime_type": mime or None,
+                        "data_bytes": raw_bytes,
+                    }
+                )
+        for child in part.get("parts") or []:
+            if isinstance(child, dict):
+                _walk(child)
+
+    _walk(payload)
+    return found
+
+
+def _gmail_message_to_record(
+    msg: Dict[str, Any],
+    *,
+    service: Any = None,
+    include_attachments: bool = True,
+) -> Dict[str, Any]:
     payload = msg.get("payload") or {}
     headers = {
         str(h.get("name") or "").lower(): str(h.get("value") or "")
         for h in (payload.get("headers") or [])
         if isinstance(h, dict)
     }
-    return {
-        "message_id": str(msg.get("id") or ""),
+    msg_id = str(msg.get("id") or "")
+    rec: Dict[str, Any] = {
+        "message_id": msg_id,
         "thread_id": msg.get("threadId"),
         "internalDate": msg.get("internalDate"),
         "date": headers.get("date"),
@@ -1098,6 +1414,11 @@ def _gmail_message_to_record(msg: Dict[str, Any]) -> Dict[str, Any]:
         "snippet": msg.get("snippet", ""),
         "body_text": _extract_gmail_payload_body(payload),
     }
+    if include_attachments and msg_id:
+        atts = _extract_gmail_attachments(service, msg_id, payload)
+        if atts:
+            rec["attachments"] = atts
+    return rec
 
 
 def fetch_gmail_messages(
@@ -1106,9 +1427,10 @@ def fetch_gmail_messages(
     query: str = DEFAULT_GMAIL_QUERY,
     max_results: int = 200,
     newer_than_days: Optional[int] = 90,
+    include_attachments: bool = True,
     service_builder: Any = None,
 ) -> List[Dict[str, Any]]:
-    """Fetches finance-filtered messages from Gmail using strictly gmail.readonly scope."""
+    """Fetches finance-filtered messages (and optional PDF/image attachments) from Gmail using strictly gmail.readonly scope."""
     os.umask(0o077)
     cred_file = Path(credentials_path).expanduser()
     tok_file = Path(token_path).expanduser()
@@ -1174,5 +1496,9 @@ def fetch_gmail_messages(
     for mid in msg_ids[:cap]:
         raw_msg = service.users().messages().get(userId="me", id=mid, format="full").execute()
         if isinstance(raw_msg, dict):
-            records.append(_gmail_message_to_record(raw_msg))
+            records.append(
+                _gmail_message_to_record(
+                    raw_msg, service=service, include_attachments=include_attachments
+                )
+            )
     return records

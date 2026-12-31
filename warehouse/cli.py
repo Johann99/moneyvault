@@ -14,6 +14,10 @@ from connectors.gmail import ingest_email_file, match_receipt_context
 from connectors.manual_assets import ingest_manual_assets
 from connectors.market_prices import ingest_market_prices
 from connectors.trade_republic import ingest_trade_republic_csv
+from warehouse.annotations import (
+    apply_annotation_batch,
+    save_transaction_annotation,
+)
 from warehouse.config import ConfigError, configured_banks, default_base_dir
 from warehouse.export import ExportError, run_export
 from warehouse.ingest import WarehouseError, open_warehouse
@@ -80,10 +84,13 @@ def _build_parser() -> argparse.ArgumentParser:
     q_sql.add_argument("--max-rows", type=int, default=DEFAULT_MAX_ROWS)
 
     # 2. mcp
-    p_mcp = sub.add_parser("mcp", help="Run local read-only stdio MCP server")
+    p_mcp = sub.add_parser("mcp", help="Run local read-only stdio MCP server (opt-in --allow-annotations)")
     p_mcp.add_argument("--db", default=default_db)
     p_mcp.add_argument("--redact", action="store_true")
     p_mcp.add_argument("--redact-strict", action="store_true")
+    p_mcp.add_argument("--allow-annotations", action="store_true")
+    p_mcp.add_argument("--rules-file", type=Path)
+    p_mcp.add_argument("--annotations-file", type=Path)
 
     # 3. import (unified local file connectors)
     p_imp = sub.add_parser("import", help="Import local files (Trade Republic, CSV, CAMT.053, assets, prices, FX)")
@@ -126,6 +133,26 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rules.add_argument("--db", default=default_db)
     p_rules.add_argument("--rules", type=Path, default=base / "rules.json")
     p_rules.add_argument("--annotations", type=Path, default=base / "annotations.json")
+
+    # 4b. annotate (non-destructive write-back for tax flags, merchant aliases & LLM batches)
+    p_ann = sub.add_parser("annotate", help="Flag transactions or apply LLM-generated annotation/rule batches")
+    p_ann.add_argument("--db", default=default_db)
+    p_ann.add_argument("--rules", type=Path, default=base / "rules.json")
+    p_ann.add_argument("--annotations", type=Path, default=base / "annotations.json")
+    ann_sub = p_ann.add_subparsers(dest="ann_cmd", required=True)
+
+    ann_tx = ann_sub.add_parser("tx", help="Flag or annotate a single booked transaction by tx_key")
+    ann_tx.add_argument("tx_key")
+    ann_tx.add_argument("--category")
+    ann_tx.add_argument("--merchant-alias")
+    ann_tx.add_argument("--tag", action="append", dest="tags")
+    ann_tx.add_argument("--note")
+    tax_grp = ann_tx.add_mutually_exclusive_group()
+    tax_grp.add_argument("--tax-relevant", dest="is_tax_relevant", action="store_true", default=None)
+    tax_grp.add_argument("--no-tax-relevant", dest="is_tax_relevant", action="store_false")
+
+    ann_batch = ann_sub.add_parser("batch", help="Apply a JSON batch of {annotations, rules} from an LLM")
+    ann_batch.add_argument("file", type=Path)
 
     # 5. export
     p_exp = sub.add_parser("export", help="Export to CSV tabs, Google Sheets, Beancount, hledger, or Budget CSV")
@@ -172,7 +199,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         if args.command == "mcp":
-            return serve_stdio(args.db, redact_mode=redact_mode)
+            return serve_stdio(
+                args.db,
+                redact_mode=redact_mode,
+                allow_annotations=args.allow_annotations,
+                rules_path=args.rules_file,
+                annotations_path=args.annotations_file,
+            )
 
         if args.command == "ui":
             from warehouse.web_ui import main as ui_main
@@ -278,6 +311,32 @@ def main(argv: Optional[List[str]] = None) -> int:
                 res = apply_rules(con, rules_path=args.rules, annotations_path=args.annotations)
             finally:
                 con.close()
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "annotate":
+            if args.ann_cmd == "tx":
+                res = save_transaction_annotation(
+                    db_path=args.db,
+                    annotations_path=args.annotations,
+                    tx_key=args.tx_key,
+                    category=args.category,
+                    merchant_alias=args.merchant_alias,
+                    tags=args.tags,
+                    note=args.note,
+                    is_tax_relevant=args.is_tax_relevant,
+                    rules_path=args.rules,
+                )
+            elif args.ann_cmd == "batch":
+                payload = json.loads(args.file.read_text(encoding="utf-8"))
+                res = apply_annotation_batch(
+                    db_path=args.db,
+                    payload=payload,
+                    annotations_path=args.annotations,
+                    rules_path=args.rules,
+                )
+            else:
+                raise WarehouseError("Unknown annotate subcommand.")
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 

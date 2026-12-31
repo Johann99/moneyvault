@@ -1,8 +1,10 @@
-"""Read-only Gmail / local email receipt import & transaction context matching CLI.
+"""Read-only Gmail / local email receipt import, PDF attachment archival & context matching CLI.
 
 Supports:
 - Offline local import from .json, .jsonl, .eml files or directories (--file)
 - Explicit opt-in live read-only Gmail API fetch (--live, strictly gmail.readonly scope)
+- Local PDF/image receipt archival (--save-attachments, default ~/.config/moneyvault/receipts, chmod 600)
+- Optional opt-in Google Drive archival into `<folder>/<YYYY>/` (--gdrive-folder-id ... --yes-cloud-upload)
 - Re-running local receipt-to-transaction matching only (--match-only)
 """
 
@@ -16,6 +18,7 @@ from typing import List, Optional
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from connectors.gdrive_receipts import GoogleDriveReceiptArchiver  # noqa: E402
 from connectors.gmail import (  # noqa: E402
     DEFAULT_GMAIL_QUERY,
     fetch_gmail_messages,
@@ -86,11 +89,68 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Maximum Gmail messages to fetch per run (default: 200, max: 1000)",
     )
     parser.add_argument(
+        "--no-attachments",
+        action="store_true",
+        help="Skip downloading PDF/image attachments from Gmail (--live)",
+    )
+    parser.add_argument(
+        "--save-attachments",
+        action="store_true",
+        help="Archive extracted PDF/image receipts locally under --receipts-dir (chmod 600)",
+    )
+    parser.add_argument(
+        "--receipts-dir",
+        type=Path,
+        default=base / "receipts",
+        help="Local folder for archived PDF/image receipts (default: ~/.config/moneyvault/receipts)",
+    )
+    parser.add_argument(
+        "--gdrive-folder-id",
+        help="Optional Google Drive root folder ID to archive receipts under <folder>/<YYYY>/",
+    )
+    parser.add_argument(
+        "--gdrive-credentials",
+        type=Path,
+        default=base / "google-service-account.json",
+        help="Google Service Account JSON or Desktop OAuth JSON for Google Drive archival (mode 0600)",
+    )
+    parser.add_argument(
+        "--gdrive-token",
+        type=Path,
+        default=base / "gdrive-token.json",
+        help="OAuth token path if --gdrive-credentials is a Desktop OAuth client (drive.file scope)",
+    )
+    parser.add_argument(
+        "--yes-cloud-upload",
+        action="store_true",
+        help="Explicit opt-in required to upload PDF receipts to Google Drive",
+    )
+    parser.add_argument(
+        "--ipv4",
+        action="store_true",
+        help="Force IPv4 for Google Drive API calls (helpful on networks with broken IPv6)",
+    )
+    parser.add_argument(
         "--no-match",
         action="store_true",
         help="Skip automatic receipt-to-transaction context matching after ingestion",
     )
     args = parser.parse_args(argv)
+
+    gdrive_archiver = None
+    if args.gdrive_folder_id:
+        if not args.yes_cloud_upload:
+            raise WarehouseError(
+                "Google Drive receipt upload requires explicit opt-in via --yes-cloud-upload."
+            )
+        gdrive_archiver = GoogleDriveReceiptArchiver(
+            root_folder_id=args.gdrive_folder_id,
+            credentials_path=args.gdrive_credentials,
+            token_path=args.gdrive_token,
+            ipv4_only=args.ipv4,
+        )
+
+    receipts_dir = args.receipts_dir if args.save_attachments else None
 
     con = open_warehouse(args.db)
     try:
@@ -100,6 +160,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 con,
                 args.file,
                 provider=args.provider or "EmailFile",
+                receipts_dir=receipts_dir,
+                gdrive_archiver=gdrive_archiver,
             )
         elif args.live:
             records = fetch_gmail_messages(
@@ -108,12 +170,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 query=args.query,
                 max_results=args.max_results,
                 newer_than_days=(args.days if args.days > 0 else None),
+                include_attachments=(not args.no_attachments),
             )
             output["import"] = ingest_email_records(
                 con,
                 records,
                 provider="Gmail",
                 source_ref=f"gmail_api:{args.days}d",
+                receipts_dir=receipts_dir,
+                gdrive_archiver=gdrive_archiver,
             )
 
         if not args.no_match or args.match_only:

@@ -1,4 +1,6 @@
-# Optional dependencies for live read-only Gmail receipt/invoice ingestion (scripts/gmail_import.py --live)
-# Core MoneyVault and offline .json/.jsonl/.eml email imports work without these packages.
+# Optional dependencies for live read-only Gmail ingestion, PDF invoice text extraction,
+# and optional Google Drive receipt archival.
+# Core MoneyVault and offline .json/.jsonl/.eml imports work without these packages.
 google-api-python-client>=2,<3
 google-auth-oauthlib>=1,<2
+pypdf>=4,<6

@@ -35,7 +35,7 @@ Zero extra packages required (pure Python 3.9+ `stdio` JSON-RPC 2.0). Opens the 
   }
 }
 ```
-*(Omit `"--redact"` if you run a local model or want unredacted text, or use `"--redact-strict"` for maximum cloud privacy.)*
+*(Omit `"--redact"` if you run a local model or want unredacted text, or use `"--redact-strict"` for maximum cloud privacy. Add `"--allow-annotations"` if you want your LLM to directly flag tax-relevant transactions or save merchant rules into local `annotations.json` / `rules.json` — raw bank data remains 100% immutable.)*
 
 ### Exposed MCP Tools, Resource & Prompts
 
@@ -49,6 +49,8 @@ Zero extra packages required (pure Python 3.9+ `stdio` JSON-RPC 2.0). Opens the 
 | Tool | `get_recurring_payments` | Deterministically detected recurring charges/subscriptions with cadence & annual cost |
 | Tool | `get_spending_by_category` | Monthly income/expenses grouped by rule-assigned or manual category |
 | Tool | `get_total_net_worth` | Combined bank + depot + manual assets/liabilities (native per currency + optional `include_eur_approx=true`) |
+| Tool (opt-in) | `annotate_transaction` | Requires `--allow-annotations`: flags a booked `tx_key` (`is_tax_relevant`, `category`, `merchant_alias`, `tags`, `note`) in local `annotations.json` and refreshes DuckDB views |
+| Tool (opt-in) | `upsert_merchant_rule` | Requires `--allow-annotations`: saves a reusable rule into local `rules.json` and refreshes DuckDB views |
 | Resource | `finance://schema` | Self-describing schema and query guidance JSON |
 | Prompts | `monthly-review`, `subscription-audit`, `tax-prep-de`, `net-worth-check`, `refund-check`, `fx-fee-audit`, `resolve-merchants` | Curated MCP prompt templates enforcing the MoneyVault data contract |
 
@@ -124,4 +126,12 @@ Example entry in `~/.config/moneyvault/rules.json`:
 }
 ```
 
-Apply once with `.venv/bin/python -m warehouse.cli rules` (or automatically on every `scripts/sync.py`), and `display_merchant`, `analytics.merchant_summary`, `analytics.recurring_payments`, and `data_transactions` exports immediately reflect the clean name.
+Apply once with `.venv/bin/python -m warehouse.cli rules` (or automatically on every `scripts/sync.py`), or apply any LLM-generated batch directly via:
+
+```sh
+.venv/bin/python -m warehouse.cli annotate batch proposed-flags.json
+# Or flag a single transaction directly (e.g. Werbungskosten):
+.venv/bin/python -m warehouse.cli annotate tx <TX_KEY> --category "Work Expenses" --tag werbungskosten --tax-relevant --note "Linked invoice PDF"
+```
+
+`display_merchant`, `is_tax_relevant`, `tags_json`, `analytics.merchant_summary`, `analytics.recurring_payments`, and `data_transactions` exports (including `context_gmail_link` & `context_gdrive_links`) immediately reflect your flags.

@@ -24,6 +24,8 @@ ALWAYS_MASK_COLUMNS = {
     "account_number",
     "identification_hash",
     "sender_email",
+    "local_path",
+    "context_receipt_paths",
 }
 ACCOUNT_KEY_COLUMNS = {"account_key"}
 STRICT_NAME_COLUMNS = {
@@ -45,6 +47,18 @@ STRICT_TEXT_COLUMNS = {
     "items_summary",
     "context_summary",
     "sample_remittance",
+    "filename",
+    "context_attachment_names",
+    "attachment_names",
+    "extracted_text_snippet",
+    "latest_context_summary",
+    "gmail_link",
+    "context_gmail_link",
+    "latest_gmail_link",
+    "gdrive_url",
+    "gdrive_links",
+    "context_gdrive_links",
+    "latest_gdrive_link",
 }
 
 

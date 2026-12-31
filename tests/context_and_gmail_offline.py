@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import gmail_import as gmail_cli  # noqa: E402
+from connectors.gdrive_receipts import GoogleDriveReceiptArchiver  # noqa: E402
 from connectors.gmail import (  # noqa: E402
     GMAIL_READONLY_SCOPES,
     fetch_gmail_messages,
@@ -25,6 +26,7 @@ from connectors.gmail import (  # noqa: E402
 )
 from warehouse import (  # noqa: E402
     WarehouseError,
+    apply_annotation_batch,
     apply_rules,
     get_unmapped_merchants,
     get_unmatched_receipts,
@@ -33,6 +35,8 @@ from warehouse import (  # noqa: E402
     run_export,
     run_matching,
     run_readonly_sql,
+    save_transaction_annotation,
+    upsert_merchant_rule,
     warehouse_overview,
 )
 from warehouse.cli import main as cli_main  # noqa: E402
@@ -581,6 +585,361 @@ def test_exports_and_cli_and_mocked_gmail_api(base: Path, db_path: Path) -> None
     assert "analytics.unmatched_receipts" in r_res["result"]["messages"][0]["content"]["text"]
 
 
+def test_pdf_gdrive_and_annotation_writeback(base: Path, db_path: Path) -> None:
+    # 1. Mocked Gmail API message WITH PDF attachment + local 0600 archive + mocked Google Drive upload
+    fake_pdf = b"%PDF-1.4\n% synthetic invoice\n"
+    raw_pdf_b64 = base64.urlsafe_b64encode(fake_pdf).decode("ascii")
+    raw_body = base64.urlsafe_b64encode("Ihre Rechnung liegt im Anhang.".encode("utf-8")).decode("ascii")
+
+    class FakeExec:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def execute(self):
+            return self._payload
+
+    class FakeAttachments:
+        def get(self, **kwargs):
+            assert kwargs["messageId"] == "gmail-pdf-1"
+            assert kwargs["id"] == "att-pdf-1"
+            return FakeExec({"data": raw_pdf_b64})
+
+    class FakeMessages:
+        def list(self, **kwargs):
+            return FakeExec({"messages": [{"id": "gmail-pdf-1"}]})
+
+        def get(self, **kwargs):
+            return FakeExec(
+                {
+                    "id": "gmail-pdf-1",
+                    "threadId": "thr-pdf-1",
+                    "internalDate": "1773792000000",
+                    "snippet": "CloudHost Rechnung im Anhang",
+                    "payload": {
+                        "headers": [
+                            {"name": "From", "value": "CloudHost <billing@cloudhost.example>"},
+                            {"name": "Subject", "value": "Ihre Rechnung 03/2026"},
+                            {"name": "Date", "value": "Wed, 18 Mar 2026 09:00:00 +0000"},
+                        ],
+                        "parts": [
+                            {"mimeType": "text/plain", "body": {"data": raw_body}},
+                            {
+                                "filename": "../Rechnung_2026_03.pdf",
+                                "mimeType": "application/pdf",
+                                "body": {"attachmentId": "att-pdf-1"},
+                            },
+                        ],
+                    },
+                }
+            )
+
+        def attachments(self):
+            return FakeAttachments()
+
+    class FakeGmailService:
+        def users(self):
+            return self
+
+        def messages(self):
+            return FakeMessages()
+
+    cred_file = base / "gmail-creds-2.json"
+    cred_file.write_text("{}", encoding="utf-8")
+    os.chmod(cred_file, 0o600)
+    fetched = fetch_gmail_messages(
+        cred_file,
+        base / "gmail-token-2.json",
+        include_attachments=True,
+        service_builder=lambda _s: FakeGmailService(),
+    )
+    assert len(fetched) == 1
+    assert len(fetched[0]["attachments"]) == 1
+    # Inject extracted PDF text (simulating pypdf when email body had no amount/order ID)
+    fetched[0]["attachments"][0]["extracted_text"] = (
+        "Rechnungsnummer: CLD-2026-03\nGesamtbetrag: 19,99 €"
+    )
+
+    # Mocked Google Drive v3 service verifying folder creation (<YYYY>) + sha256 idempotency
+    created_folders = []
+    uploaded_files = []
+
+    class FakeDriveFiles:
+        def __init__(self):
+            self._folders = {}
+            self._files = {}
+
+        def list(self, **kwargs):
+            q = kwargs.get("q", "")
+            if "mimeType = 'application/vnd.google-apps.folder'" in q:
+                for name, fid in self._folders.items():
+                    if f"name = '{name}'" in q:
+                        return FakeExec({"files": [{"id": fid, "name": name}]})
+                return FakeExec({"files": []})
+            for sha, info in self._files.items():
+                if sha in q:
+                    return FakeExec({"files": [info]})
+            return FakeExec({"files": []})
+
+        def create(self, **kwargs):
+            body = kwargs["body"]
+            if body.get("mimeType") == "application/vnd.google-apps.folder":
+                fid = f"folder-{body['name']}"
+                self._folders[body["name"]] = fid
+                created_folders.append((body["name"], body["parents"]))
+                return FakeExec({"id": fid})
+            fid = f"drv-file-{len(self._files) + 1}"
+            url = f"https://drive.google.com/file/d/{fid}/view"
+            sha = body["appProperties"]["moneyvault_sha256"]
+            self._files[sha] = {"id": fid, "webViewLink": url}
+            uploaded_files.append((body["name"], body["parents"], sha))
+            return FakeExec({"id": fid, "webViewLink": url})
+
+    class FakeDriveService:
+        def __init__(self):
+            self._f = FakeDriveFiles()
+
+        def files(self):
+            return self._f
+
+    drive_service = FakeDriveService()
+    archiver = GoogleDriveReceiptArchiver(
+        root_folder_id="root-mv-folder",
+        drive_service=drive_service,
+    )
+    receipts_dir = base / "receipts"
+
+    con = open_warehouse(str(db_path))
+    try:
+        res1 = ingest_email_records(
+            con,
+            fetched,
+            provider="Gmail",
+            source_ref="mock_pdf_api",
+            receipts_dir=receipts_dir,
+            gdrive_archiver=archiver,
+        )
+        assert res1["attachments_saved"] == 1
+        assert res1["gdrive_uploaded"] == 1
+        assert created_folders == [("2026", ["root-mv-folder"])]
+        assert len(uploaded_files) == 1
+        # Path traversal stripped from "../Rechnung_2026_03.pdf"
+        assert ".." not in uploaded_files[0][0]
+        assert uploaded_files[0][1] == ["folder-2026"]
+
+        # Re-ingesting is 100% idempotent — must NOT re-upload to Google Drive!
+        res2 = ingest_email_records(
+            con,
+            fetched,
+            provider="Gmail",
+            source_ref="mock_pdf_api",
+            receipts_dir=receipts_dir,
+            gdrive_archiver=archiver,
+        )
+        assert res2["gdrive_uploaded"] == 0
+        assert len(uploaded_files) == 1
+
+        # Extracted PDF text supplied amount (19.99 EUR) & order_id (CLD-2026-03) and local file is 0600
+        att_row = con.execute(
+            """
+            SELECT ra.filename, ra.local_path, ra.gdrive_url, rc.amount, rc.order_id, rc.gmail_link
+            FROM normalized.receipt_attachments ra
+            JOIN normalized.receipt_context rc ON rc.context_id = ra.context_id
+            WHERE rc.message_id = 'gmail-pdf-1'
+            """
+        ).fetchone()
+        assert att_row[0] == "Rechnung_2026_03.pdf"
+        local_pdf = Path(att_row[1])
+        assert local_pdf.is_file()
+        assert (local_pdf.stat().st_mode & 0o777) == 0o600
+        assert att_row[2] == "https://drive.google.com/file/d/drv-file-1/view"
+        assert str(att_row[3]) == "19.99"
+        assert att_row[4] == "CLD-2026-03"
+        assert att_row[5] == "https://mail.google.com/mail/u/0/#all/gmail-pdf-1"
+
+        # Match & verify booked_transactions surfaces Gmail link + Drive link + attachment name
+        match_receipt_context(con)
+        cloud_tx = con.execute(
+            """
+            SELECT tx_key, context_attachment_names, context_gmail_link, context_gdrive_links, context_receipt_paths
+            FROM analytics.booked_transactions
+            WHERE entry_reference = 'TX-CLOUD-1'
+            """
+        ).fetchone()
+        cloud_tx_key = cloud_tx[0]
+        assert "Rechnung_2026_03.pdf" in (cloud_tx[1] or "")
+        assert cloud_tx[2] == "https://mail.google.com/mail/u/0/#all/gmail-pdf-1"
+        assert "https://drive.google.com/file/d/drv-file-1/view" in (cloud_tx[3] or "")
+        assert str(receipts_dir) in (cloud_tx[4] or "")
+
+        # Redaction: standard masks local_path/context_receipt_paths; strict masks links & filenames
+        std_tx = run_readonly_sql(
+            con,
+            "SELECT context_receipt_paths, context_gdrive_links FROM analytics.booked_transactions WHERE entry_reference = 'TX-CLOUD-1'",
+            redact_mode="standard",
+        )
+        assert std_tx["rows"][0]["context_receipt_paths"].startswith("REDACTED_")
+        assert "drive.google.com" in std_tx["rows"][0]["context_gdrive_links"]
+
+        strict_tx = run_readonly_sql(
+            con,
+            "SELECT context_attachment_names, context_gmail_link, context_gdrive_links FROM analytics.booked_transactions WHERE entry_reference = 'TX-CLOUD-1'",
+            redact_mode="strict",
+        )
+        assert strict_tx["rows"][0]["context_attachment_names"] == "[REDACTED]"
+        assert strict_tx["rows"][0]["context_gmail_link"] == "[REDACTED]"
+        assert strict_tx["rows"][0]["context_gdrive_links"] == "[REDACTED]"
+    finally:
+        con.close()
+
+    # 2. CLI guard: --gdrive-folder-id without --yes-cloud-upload must fail
+    try:
+        gmail_cli.main(["--db", str(db_path), "--match-only", "--gdrive-folder-id", "folder-1"])
+    except WarehouseError:
+        pass
+    else:
+        raise AssertionError("Expected WarehouseError without --yes-cloud-upload")
+
+    # 3. Sandboxed LLM Annotation Write-Back (default MCP = read-only, opt-in = annotate + upsert rule)
+    default_tools = handle_request(str(db_path), {"jsonrpc": "2.0", "id": 20, "method": "tools/list"})
+    assert len(default_tools["result"]["tools"]) == 8
+    blocked_write = handle_request(
+        str(db_path),
+        {
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {"name": "annotate_transaction", "arguments": {"tx_key": cloud_tx_key, "is_tax_relevant": True}},
+        },
+        allow_annotations=False,
+    )
+    assert blocked_write["result"]["isError"] is True
+
+    optin_tools = handle_request(
+        str(db_path),
+        {"jsonrpc": "2.0", "id": 22, "method": "tools/list"},
+        allow_annotations=True,
+    )
+    assert len(optin_tools["result"]["tools"]) == 10
+
+    ann_file = base / "annotations.json"
+    rules_file = base / "rules.json"
+    flag_resp = handle_request(
+        str(db_path),
+        {
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "annotate_transaction",
+                "arguments": {
+                    "tx_key": cloud_tx_key,
+                    "category": "Work Expenses",
+                    "tags": ["werbungskosten", "hosting"],
+                    "note": "Server hosting for work projects (invoice linked)",
+                    "is_tax_relevant": True,
+                },
+            },
+        },
+        allow_annotations=True,
+        rules_path=rules_file,
+        annotations_path=ann_file,
+    )
+    assert flag_resp["result"]["isError"] is False
+    assert (ann_file.stat().st_mode & 0o777) == 0o600
+
+    # Unknown tx_key must be rejected cleanly
+    bad_tx = handle_request(
+        str(db_path),
+        {
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "tools/call",
+            "params": {"name": "annotate_transaction", "arguments": {"tx_key": "does-not-exist", "is_tax_relevant": True}},
+        },
+        allow_annotations=True,
+        rules_path=rules_file,
+        annotations_path=ann_file,
+    )
+    assert bad_tx["result"]["isError"] is True
+
+    # Upsert rule via MCP
+    rule_resp = handle_request(
+        str(db_path),
+        {
+            "jsonrpc": "2.0",
+            "id": 25,
+            "method": "tools/call",
+            "params": {
+                "name": "upsert_merchant_rule",
+                "arguments": {
+                    "name": "retourenshop_rule",
+                    "match": {"counterparty_contains": ["retourenshop"]},
+                    "set": {"merchant_alias": "RetourenShop", "category": "Shopping"},
+                },
+            },
+        },
+        allow_annotations=True,
+        rules_path=rules_file,
+        annotations_path=ann_file,
+    )
+    assert rule_resp["result"]["isError"] is False
+    assert (rules_file.stat().st_mode & 0o777) == 0o600
+
+    # CLI `moneyvault annotate batch` works end-to-end
+    batch_file = base / "llm-batch.json"
+    write_json(
+        batch_file,
+        {
+            "rules": [
+                {
+                    "name": "pos_alpha_rule",
+                    "match": {"counterparty_contains": ["terminal alpha"]},
+                    "set": {"merchant_alias": "Corner Cafe", "category": "Dining"},
+                }
+            ],
+            "annotations": {
+                cloud_tx_key: {"note": "Confirmed Werbungskosten 2026"}
+            },
+        },
+    )
+    buf = io.StringIO()
+    old_stdout = sys.stdout
+    try:
+        sys.stdout = buf
+        assert cli_main(
+            [
+                "annotate",
+                "--db",
+                str(db_path),
+                "--rules",
+                str(rules_file),
+                "--annotations",
+                str(ann_file),
+                "batch",
+                str(batch_file),
+            ]
+        ) == 0
+    finally:
+        sys.stdout = old_stdout
+    batch_out = json.loads(buf.getvalue())
+    assert batch_out["annotations_updated"] == 1
+    assert batch_out["rules_upserted"] == 1
+
+    # Export data_transactions.csv and verify tax flag + tags + note + attachment + Gmail & Drive links!
+    out_sheet = base / "export-tax-sheet"
+    run_export(str(db_path), out_dir=out_sheet, include_transactions=True)
+    with (out_sheet / "data_transactions.csv").open(encoding="utf-8") as handle:
+        tx_rows = list(csv.DictReader(handle))
+    cloud_csv = next(r for r in tx_rows if r["signed_amount"] == "-19.99")
+    assert cloud_csv["category"] == "Work Expenses"
+    assert cloud_csv["is_tax_relevant"] == "True"
+    assert "werbungskosten" in cloud_csv["tags_json"]
+    assert cloud_csv["annotation_note"] == "Confirmed Werbungskosten 2026"
+    assert "Rechnung_2026_03.pdf" in cloud_csv["context_attachment_names"]
+    assert cloud_csv["context_gmail_link"] == "https://mail.google.com/mail/u/0/#all/gmail-pdf-1"
+    assert cloud_csv["context_gdrive_links"] == "https://drive.google.com/file/d/drv-file-1/view"
+
+
 def main() -> None:
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp:
@@ -589,6 +948,7 @@ def main() -> None:
         test_merchant_aliases_and_unmapped(base, db_path)
         test_email_ingest_and_context_matching(base, db_path)
         test_exports_and_cli_and_mocked_gmail_api(base, db_path)
+        test_pdf_gdrive_and_annotation_writeback(base, db_path)
     print("OK")
 
 

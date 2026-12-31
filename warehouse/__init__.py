@@ -1,5 +1,10 @@
 """Lokales DuckDB-Warehouse mit Roh-, Normalisierungs-, Matching-, Regel-, Sync- und Lese-Schicht."""
 
+from warehouse.annotations import (
+    apply_annotation_batch,
+    save_transaction_annotation,
+    upsert_merchant_rule,
+)
 from warehouse.config import (
     ConfigError,
     bank_slug,
@@ -58,6 +63,9 @@ __all__ = [
     "ingest_imports_dir",
     "run_matching",
     "apply_rules",
+    "save_transaction_annotation",
+    "upsert_merchant_rule",
+    "apply_annotation_batch",
     "load_rules_file",
     "load_annotations_file",
     "inspect_session",

@@ -7,10 +7,13 @@ Unterstützt Tools, Resources, kuratierte Prompts und optionalen PII-Redaktionsm
 
 import argparse
 import json
+from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional
 
+from warehouse.annotations import save_transaction_annotation, upsert_merchant_rule
 from warehouse.config import default_base_dir
+from warehouse.ingest import WarehouseError
 from warehouse.query import (
     DEFAULT_MAX_ROWS,
     QueryError,
@@ -154,6 +157,59 @@ TOOLS = [
     },
 ]
 
+ANNOTATION_TOOLS = [
+    {
+        "name": "annotate_transaction",
+        "description": (
+            "Opt-in non-destructive write-back: flags a booked transaction in local annotations.json "
+            "(e.g. is_tax_relevant=true for Werbungskosten, category, merchant_alias, tags, note) "
+            "and refreshes analytics.booked_transactions. Never modifies raw or normalized bank records."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tx_key": {"type": "string", "description": "Target transaction tx_key from analytics.booked_transactions"},
+                "category": {"type": "string", "description": "Spending/income category (e.g. 'Work Expenses', 'Groceries')"},
+                "merchant_alias": {"type": "string", "description": "Human-readable merchant name override"},
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of tags (e.g. ['werbungskosten', 'homeoffice'])",
+                },
+                "note": {"type": "string", "description": "Short rationale or admin note"},
+                "is_tax_relevant": {"type": "boolean", "description": "Mark transaction as tax-relevant"},
+            },
+            "required": ["tx_key"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "upsert_merchant_rule",
+        "description": (
+            "Opt-in non-destructive write-back: creates or updates a reusable rule in local rules.json "
+            "(e.g. mapping cryptic counterparty names to merchant_alias + category + tax flags) "
+            "and refreshes analytics views immediately."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Unique rule name (e.g. 'rewe_local_franchisee')"},
+                "match": {
+                    "type": "object",
+                    "description": "Match criteria (counterparty_contains, remittance_contains, text_contains, regex, provider, direction, min_amount, max_amount)",
+                },
+                "set": {
+                    "type": "object",
+                    "description": "Target fields (merchant_alias, category, tags, note, is_tax_relevant)",
+                },
+                "continue_matching": {"type": "boolean", "description": "Allow subsequent rules to also apply"},
+            },
+            "required": ["name", "match", "set"],
+            "additionalProperties": False,
+        },
+    },
+]
+
 RESOURCES = [
     {
         "uri": "finance://schema",
@@ -222,17 +278,21 @@ def _render_prompt(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         )
     elif name == "subscription-audit":
         text = (
-            "Call get_recurring_payments with direction='DBIT'. Group recurring charges into subscriptions, "
-            "utilities/contracts, and insurance. Show cadence, average charge, estimated annual cost, and "
-            "flag any price increases (high amount_spread_pct) or potentially redundant services."
+            "Call get_recurring_payments with direction='DBIT'. Group recurring charges into utilities "
+            "(electricity, gas, internet, mobile), insurance, and subscriptions/memberships. Show cadence, "
+            "average charge, estimated annual cost, any linked contract/invoice context "
+            "(latest_context_summary, latest_gmail_link, latest_gdrive_link), and flag price increases "
+            "(high amount_spread_pct) or overpriced contracts worth switching."
         )
     elif name == "tax-prep-de":
         year = arguments.get("year") or "the last full calendar year"
         text = (
             f"Prepare a structured tax checklist for {year}. Call get_depot_summary (annual_tax_summary) "
             "for interest, dividends, fees, and withheld taxes. Then run_sql on analytics.booked_transactions "
-            "for bookings marked is_tax_relevant=TRUE as well as potential work expenses (Werbungskosten), "
-            "donations (Spenden), and insurance payments, excluding internal transfers and funding legs."
+            "(including display_merchant, context_summary, context_attachment_names, context_gmail_link, "
+            "and context_gdrive_links) for bookings marked is_tax_relevant=TRUE as well as potential "
+            "work expenses (Werbungskosten), donations (Spenden), and deductible insurance, excluding "
+            "internal transfers and funding legs. If annotate_transaction is enabled, offer to flag confirmed items."
         )
     elif name == "net-worth-check":
         text = (
@@ -280,7 +340,43 @@ def _call_tool(
     name: str,
     arguments: Dict[str, Any],
     redact_mode: Optional[str] = None,
+    allow_annotations: bool = False,
+    rules_path: Optional[Path] = None,
+    annotations_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
+    if name in ("annotate_transaction", "upsert_merchant_rule"):
+        if not allow_annotations:
+            raise QueryError(
+                "Annotation write-back is disabled (read-only mode). Start MCP server with --allow-annotations to opt in."
+            )
+        db_dir = Path(db_path).expanduser().parent
+        eff_rules = rules_path or (db_dir / "rules.json")
+        eff_ann = annotations_path or (db_dir / "annotations.json")
+        try:
+            if name == "annotate_transaction":
+                return save_transaction_annotation(
+                    db_path=db_path,
+                    annotations_path=eff_ann,
+                    tx_key=arguments.get("tx_key"),
+                    category=arguments.get("category"),
+                    merchant_alias=arguments.get("merchant_alias"),
+                    tags=arguments.get("tags"),
+                    note=arguments.get("note"),
+                    is_tax_relevant=arguments.get("is_tax_relevant"),
+                    rules_path=eff_rules,
+                )
+            return upsert_merchant_rule(
+                db_path=db_path,
+                rules_path=eff_rules,
+                name=arguments.get("name"),
+                match=arguments.get("match"),
+                set_values=arguments.get("set"),
+                continue_matching=bool(arguments.get("continue_matching", False)),
+                annotations_path=eff_ann,
+            )
+        except WarehouseError as exc:
+            raise QueryError(str(exc)) from None
+
     con = open_readonly(db_path)
     try:
         if name == "warehouse_overview":
@@ -330,6 +426,9 @@ def handle_request(
     db_path: str,
     message: Dict[str, Any],
     redact_mode: Optional[str] = None,
+    allow_annotations: bool = False,
+    rules_path: Optional[Path] = None,
+    annotations_path: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
     """Verarbeitet eine einzelne MCP-JSON-RPC-2.0-Nachricht und gibt die Antwort zurück."""
     method = message.get("method")
@@ -360,7 +459,8 @@ def handle_request(
         return ok({})
 
     if method == "tools/list":
-        return ok({"tools": TOOLS})
+        exposed = list(TOOLS) + (list(ANNOTATION_TOOLS) if allow_annotations else [])
+        return ok({"tools": exposed})
 
     if method == "tools/call":
         name = params.get("name")
@@ -368,7 +468,15 @@ def handle_request(
         if not isinstance(name, str) or not isinstance(args, dict):
             return err(-32602, "Ungültige Parameter für tools/call.")
         try:
-            payload = _call_tool(db_path, name, args, redact_mode=redact_mode)
+            payload = _call_tool(
+                db_path,
+                name,
+                args,
+                redact_mode=redact_mode,
+                allow_annotations=allow_annotations,
+                rules_path=rules_path,
+                annotations_path=annotations_path,
+            )
             return ok(
                 {
                     "content": [
@@ -429,6 +537,9 @@ def serve_stdio(
     stdin=None,
     stdout=None,
     redact_mode: Optional[str] = None,
+    allow_annotations: bool = False,
+    rules_path: Optional[Path] = None,
+    annotations_path: Optional[Path] = None,
 ) -> int:
     in_stream = stdin or sys.stdin
     out_stream = stdout or sys.stdout
@@ -445,7 +556,14 @@ def serve_stdio(
                 "error": {"code": -32700, "message": "Ungültiges JSON."},
             }
         else:
-            response = handle_request(db_path, message, redact_mode=redact_mode)
+            response = handle_request(
+                db_path,
+                message,
+                redact_mode=redact_mode,
+                allow_annotations=allow_annotations,
+                rules_path=rules_path,
+                annotations_path=annotations_path,
+            )
         if response is not None:
             out_stream.write(json.dumps(response, ensure_ascii=False) + "\n")
             out_stream.flush()
@@ -453,7 +571,8 @@ def serve_stdio(
 
 
 def main() -> int:
-    default_db = str(default_base_dir() / "warehouse.duckdb")
+    base = default_base_dir()
+    default_db = str(base / "warehouse.duckdb")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default=default_db, help="Pfad zur lokalen DuckDB-Datei")
     parser.add_argument(
@@ -466,9 +585,30 @@ def main() -> int:
         action="store_true",
         help="Strenger Privacy-Modus: pseudonymisiert zusätzlich Gegenpartei-Namen und entfernt Verwendungszwecke",
     )
+    parser.add_argument(
+        "--allow-annotations",
+        action="store_true",
+        help="Opt-in: enables annotate_transaction and upsert_merchant_rule tools (writes only to annotations.json/rules.json)",
+    )
+    parser.add_argument(
+        "--rules-file",
+        type=Path,
+        help="Optional path to rules.json when --allow-annotations is enabled",
+    )
+    parser.add_argument(
+        "--annotations-file",
+        type=Path,
+        help="Optional path to annotations.json when --allow-annotations is enabled",
+    )
     args = parser.parse_args()
     mode = "strict" if args.redact_strict else ("standard" if args.redact else None)
-    return serve_stdio(args.db, redact_mode=mode)
+    return serve_stdio(
+        args.db,
+        redact_mode=mode,
+        allow_annotations=args.allow_annotations,
+        rules_path=args.rules_file,
+        annotations_path=args.annotations_file,
+    )
 
 
 if __name__ == "__main__":

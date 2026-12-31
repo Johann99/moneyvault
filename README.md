@@ -5,7 +5,7 @@
 > [!NOTE]
 > **Early Beta:** MoneyVault is an early-stage open-source project and has only been tested with a handful of providers so far (C24, N26, PayPal, Trade Republic). Other EU banks may behave slightly differently (e.g. OAuth domains, date fields, or transaction IDs). Everything is strictly read-only, but please double-check important numbers and feel free to open an issue if your bank behaves unexpectedly.
 
-Pull all your European bank accounts, **PayPal**, and brokerage depots (including **Trade Republic**) into **one local database you control**, then plug in **any LLM you already use** (Claude, ChatGPT, Gemini, Antigravity, Cursor, or a local model via Ollama) to prepare your taxes, catch subscription traps, audit contracts, spot missing refunds, or track your net worth.
+Pull all your European bank accounts, **PayPal**, brokerage depots (including **Trade Republic**), and optional **read-only Gmail invoices & PDF receipts** into **one local financial context layer you control**, then plug in **any LLM you already use** (Claude, ChatGPT, Gemini, Antigravity, Cursor, or a local model via Ollama) to flag tax-deductible expenses (*Werbungskosten*), optimize electricity/gas/internet contracts, catch subscription traps, spot missing refunds, or track your net worth. See [docs/VISION.md](docs/VISION.md) for the product north star.
 
 ---
 
@@ -24,7 +24,7 @@ Pull all your European bank accounts, **PayPal**, and brokerage depots (includin
 - **Strictly read-only**: Uses regulated EU Open Banking (AIS) for balances and transaction history only. Your LLM connects through a locked-down `read_only=True` sandbox (`enable_external_access=False`) with zero access to keys or bank sessions.
 - **2,500+ EU banks, PayPal, Depots & local files**: Connects directly to European banks **and PayPal** via [Enable Banking](https://enablebanking.com/) alongside **Trade Republic**, **ISO 20022 CAMT.053 XML**, configurable **CSV** (credit cards & history), **manual assets/liabilities**, and optional local **market prices**.
 - **Clean numbers & honest FX**: Automatic deduplication, historization, genuine bank exchange-rate capture, and non-destructive matching for internal transfers, PayPal debits, brokerage funding, and credit card settlements — with explicit approximation disclosure if opt-in reference FX rates are ever used.
-- **Rich spending context (Merchant Aliases + Optional Gmail Receipts)**: Map cryptic legal/franchisee names (e.g. local grocery franchisees) to readable `display_merchant` aliases via `rules.json` + `analytics.unmapped_merchants`, and optionally link read-only Gmail/email orders, invoices, and refunds directly onto your booked transactions (`context_summary`, `analytics.unmatched_receipts`).
+- **Rich spending context (Merchant Aliases + Gmail PDF Invoices + Optional Google Drive Archive)**: Map cryptic legal/franchisee names to readable `display_merchant` aliases via `rules.json` + `analytics.unmapped_merchants`, link read-only Gmail/email orders, contracts, PDF invoices, and refunds onto booked transactions & recurring utilities (`context_summary`, `context_gmail_link`, optional `<YYYY>/` Google Drive `context_gdrive_links`), and cleanly flag tax-relevant items (`is_tax_relevant`, `tags`) back into the warehouse & exported sheets without ever touching raw bank data.
 - **Privacy-first LLM docking**: Built-in `stdio` MCP server with curated prompts, deterministic analytics views (`recurring_payments`, `spending_by_category`, `unmapped_merchants`, `unmatched_receipts`, `total_net_worth`), declarative tagging rules, and optional `--redact` / `--redact-strict` PII masking for cloud LLMs.
 - **No coding required**: Click through the **local Web UI** (`scripts/ui.py`), use the **interactive terminal wizard** (`scripts/setup.py`), or install the unified `moneyvault` CLI (`pip install -e .` / Docker) on **Linux, macOS, or Windows (WSL2)**.
 
@@ -130,7 +130,9 @@ The wizard walks you through 4 simple steps:
 
 | Guide | What's inside |
 |---|---|
-| [docs/LLM_GUIDE.md](docs/LLM_GUIDE.md) | Connecting any LLM (MCP, CLI, Google Sheets), data contract, and example prompts |
+| [docs/VISION.md](docs/VISION.md) | Product North Star: MoneyVault as a zero-overhead local LLM financial context layer |
+| [docs/VISION.md](docs/VISION.md) | Product north star: MoneyVault as the local financial context layer for your LLM |
+| [docs/LLM_GUIDE.md](docs/LLM_GUIDE.md) | Connecting any LLM (MCP, opt-in annotation write-back, CLI, Google Sheets), data contract, and prompts |
 | [docs/BANKIMPORT.md](docs/BANKIMPORT.md) | Enable Banking authorization flow, 180-day session reuse, and local CSV checks |
 | [docs/WAREHOUSE.md](docs/WAREHOUSE.md) | Three-layer DuckDB schema, deduplication, historization, and transfer matching |
 | [docs/TRADE_REPUBLIC.md](docs/TRADE_REPUBLIC.md) | File-based Trade Republic CSV depot connector and tax/position views |

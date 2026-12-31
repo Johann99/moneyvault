@@ -58,28 +58,48 @@ Expected JSON format (single object, JSON array, `{"messages": [...]}`, or JSONL
    chmod 600 ~/.config/moneyvault/gmail-credentials.json
    ```
 
-### 3. Fetch & match finance receipts (read-only)
+### 3. Fetch, archive PDFs & match finance receipts (read-only)
 
 ```sh
 # First run opens a local browser consent screen for gmail.readonly only
-# and stores the refreshable token at ~/.config/moneyvault/gmail-token.json (chmod 600)
-.venv/bin/python scripts/gmail_import.py --live --days 90
+# and stores the refreshable token at ~/.config/moneyvault/gmail-token.json (chmod 600).
+# --save-attachments archives PDF/image invoices locally under ~/.config/moneyvault/receipts/<YYYY>/ (chmod 600)
+# and extracts PDF text locally via pypdf to capture invoice amounts/numbers even when the email body is empty.
+.venv/bin/python scripts/gmail_import.py --live --days 90 --save-attachments
 ```
 
 On a headless server (e.g. Linux homelab), authorize once on your laptop to generate `gmail-token.json`, then copy both `gmail-credentials.json` and `gmail-token.json` via `scp` (`chmod 600`) to `~/.config/moneyvault/` on the server.
 
 ---
 
+## Option C: Clean Google Drive Receipt Archival (Opt-In)
+
+Want every matched PDF invoice cleanly filed in Google Drive (`<Your Folder>/<YYYY>/<date>_<merchant>_<filename>.pdf`) with a clickable **`context_gdrive_links`** column right inside your DuckDB warehouse and `data_transactions` Google Sheet?
+
+1. Create a folder in Google Drive (e.g. `MoneyVault Receipts`) and copy its **Folder ID** from the URL (`https://drive.google.com/drive/folders/<FOLDER_ID>`).
+2. **Share that single folder** (Editor) with the same Google Service Account email you already use for Google Sheets (`~/.config/moneyvault/google-service-account.json`, mode `0600`) — or pass a Desktop OAuth client with `--gdrive-token`.
+   - MoneyVault requests strictly the least-privilege **`https://www.googleapis.com/auth/drive.file`** scope (it can only touch files it uploads itself, never read your other Drive files).
+3. Run with explicit opt-in (`--yes-cloud-upload`):
+
+```sh
+.venv/bin/python scripts/gmail_import.py --live --days 90 --save-attachments \
+  --gdrive-folder-id YOUR_DRIVE_FOLDER_ID --yes-cloud-upload --ipv4
+```
+
+Uploads are **100% idempotent** (deduplicated by `sha256` both in DuckDB and via Google Drive `appProperties`), so re-running never creates duplicate folders or PDFs.
+
+---
+
 ## How Matching & DuckDB Layers Work
 
 1. **`raw.email_messages`**: Stores raw message metadata and JSON payload with provenance.
-2. **`normalized.receipt_context`**: Deterministically extracts `event_date`, `sender_name`, `sender_email`, `sender_domain`, `doc_type` (`order`, `invoice`, `refund`, `return`, `subscription`, `contract`, `receipt`, `other`), `merchant_hint`, `amount`, `currency`, `order_id`, and `items_summary`.
+2. **`normalized.receipt_context` & `normalized.receipt_attachments`**: Deterministically extracts `event_date`, `sender_name`, `sender_email`, `sender_domain`, `doc_type` (`order`, `invoice`, `refund`, `return`, `subscription`, `contract`, `receipt`, `other`), `merchant_hint`, `amount`, `currency`, `order_id`, `items_summary`, `gmail_link`, and PDF/image attachment metadata (`filename`, `sha256`, `local_path`, `gdrive_file_id`, `gdrive_url`, `extracted_text_snippet`).
 3. **`normalized.transaction_context_links`**: Non-destructively links receipts to booked bank transactions (`created_by = 'auto_context_matcher'`, preserving any manual links):
    - **High confidence (`order_id_and_amount` / `order_id_in_remittance`)**: Order or invoice ID appears in the transaction's `remittance_text` within `-5..+21` days.
    - **High confidence (`amount_date_merchant`)**: Exact amount + currency + direction (`DBIT` for orders/invoices, `CRDT` for refunds/returns) within date window + merchant/domain token overlap.
    - **Medium confidence (`amount_unique_window`)**: Exact amount + currency + direction within a tight date window when there is strictly **one** candidate transaction (helpful when bank statements show a legal franchisee name instead of the brand name).
-4. **`analytics.booked_transactions`**: Exposes aggregated `context_count`, `context_doc_type`, `context_merchant`, `context_order_id`, `context_confidence`, and `context_summary` without duplicating transaction rows.
-5. **`analytics.unmatched_receipts`**: Lists receipts not yet linked to a bank booking — ideal for catching missing refunds (`doc_type IN ('refund', 'return')`).
+4. **`analytics.booked_transactions` & `analytics.recurring_payments`**: Exposes aggregated `context_count`, `context_doc_type`, `context_merchant`, `context_order_id`, `context_confidence`, `context_summary`, `context_attachment_names`, `context_gmail_link`, and `context_gdrive_links` without duplicating transaction rows — and carries the latest contract/invoice context + links onto recurring utility/subscription payments!
+5. **`analytics.unmatched_receipts`**: Lists receipts not yet linked to a bank booking (incl. attachments & Drive/Gmail links) — ideal for catching missing refunds (`doc_type IN ('refund', 'return')`).
 
 ```sh
 # Inspect unmatched refunds / orders

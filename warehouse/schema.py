@@ -323,10 +323,26 @@ TABLE_STATEMENTS = [
         order_id VARCHAR,
         items_summary VARCHAR,
         snippet VARCHAR,
+        gmail_link VARCHAR,
         content_hash VARCHAR NOT NULL,
         first_seen_at TIMESTAMPTZ NOT NULL,
         last_seen_at TIMESTAMPTZ NOT NULL,
         version_count INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS normalized.receipt_attachments (
+        attachment_key VARCHAR PRIMARY KEY,
+        context_id VARCHAR NOT NULL,
+        filename VARCHAR NOT NULL,
+        mime_type VARCHAR,
+        size_bytes INTEGER,
+        sha256 VARCHAR,
+        local_path VARCHAR,
+        gdrive_file_id VARCHAR,
+        gdrive_url VARCHAR,
+        extracted_text_snippet VARCHAR,
+        ingested_at TIMESTAMPTZ NOT NULL
     )
     """,
     """
@@ -356,6 +372,7 @@ MIGRATION_STATEMENTS = [
     "ALTER TABLE normalized.transaction_history ADD COLUMN IF NOT EXISTS fx_unit_currency VARCHAR",
     "ALTER TABLE normalized.transaction_history ADD COLUMN IF NOT EXISTS fx_rate_type VARCHAR",
     "ALTER TABLE normalized.transaction_annotations ADD COLUMN IF NOT EXISTS merchant_alias VARCHAR",
+    "ALTER TABLE normalized.receipt_context ADD COLUMN IF NOT EXISTS gmail_link VARCHAR",
 ]
 
 # --- Schicht 3: Analytische Modelle ---
@@ -396,6 +413,7 @@ VIEW_STATEMENTS = [
             rc.doc_type,
             rc.merchant_hint,
             rc.order_id,
+            rc.gmail_link,
             COALESCE(NULLIF(TRIM(rc.items_summary), ''), NULLIF(TRIM(rc.subject), '')) AS summary_piece,
             l.confidence,
             ROW_NUMBER() OVER (
@@ -408,6 +426,16 @@ VIEW_STATEMENTS = [
         FROM normalized.transaction_context_links l
         JOIN normalized.receipt_context rc ON rc.context_id = l.context_id
     ),
+    tx_attachments AS (
+        SELECT
+            l.tx_key,
+            STRING_AGG(DISTINCT ra.filename, ', ' ORDER BY ra.filename) AS attachment_names,
+            STRING_AGG(DISTINCT ra.local_path, ' | ' ORDER BY ra.local_path) FILTER (WHERE ra.local_path IS NOT NULL) AS receipt_paths,
+            STRING_AGG(DISTINCT ra.gdrive_url, ' | ' ORDER BY ra.gdrive_url) FILTER (WHERE ra.gdrive_url IS NOT NULL) AS gdrive_links
+        FROM normalized.transaction_context_links l
+        JOIN normalized.receipt_attachments ra ON ra.context_id = l.context_id
+        GROUP BY l.tx_key
+    ),
     tx_context AS (
         SELECT
             tx_key,
@@ -416,6 +444,7 @@ VIEW_STATEMENTS = [
             MAX(CASE WHEN rn = 1 THEN merchant_hint END) AS context_merchant,
             MAX(CASE WHEN rn = 1 THEN order_id END) AS context_order_id,
             MAX(CASE WHEN rn = 1 THEN confidence END) AS context_confidence,
+            MAX(CASE WHEN rn = 1 THEN gmail_link END) AS context_gmail_link,
             STRING_AGG(
                 DISTINCT CASE
                     WHEN summary_piece IS NOT NULL AND order_id IS NOT NULL
@@ -478,10 +507,15 @@ VIEW_STATEMENTS = [
         ctx.context_merchant,
         ctx.context_order_id,
         ctx.context_confidence,
-        ctx.context_summary
+        ctx.context_summary,
+        ctx.context_gmail_link,
+        att.attachment_names AS context_attachment_names,
+        att.receipt_paths AS context_receipt_paths,
+        att.gdrive_links AS context_gdrive_links
     FROM normalized.transactions t
     LEFT JOIN normalized.transaction_annotations ann ON ann.tx_key = t.tx_key
     LEFT JOIN tx_context ctx ON ctx.tx_key = t.tx_key
+    LEFT JOIN tx_attachments att ON att.tx_key = t.tx_key
     WHERE t.status = 'BOOK'
     """,
     """
@@ -773,7 +807,11 @@ VIEW_STATEMENTS = [
             direction,
             signed_amount,
             effective_date,
-            category
+            category,
+            context_doc_type,
+            context_summary,
+            context_gmail_link,
+            context_gdrive_links
         FROM analytics.booked_transactions
         WHERE effective_date IS NOT NULL
           AND NOT is_internal_transfer
@@ -801,7 +839,11 @@ VIEW_STATEMENTS = [
                 WHEN AVG(ABS(signed_amount)) > 0
                 THEN ROUND((MAX(ABS(signed_amount)) - MIN(ABS(signed_amount))) * 100.0 / AVG(ABS(signed_amount)), 1)
                 ELSE 0.0
-            END AS amount_spread_pct
+            END AS amount_spread_pct,
+            ARG_MAX(context_doc_type, effective_date) FILTER (WHERE context_doc_type IS NOT NULL) AS latest_context_doc_type,
+            ARG_MAX(context_summary, effective_date) FILTER (WHERE context_summary IS NOT NULL) AS latest_context_summary,
+            ARG_MAX(context_gmail_link, effective_date) FILTER (WHERE context_gmail_link IS NOT NULL) AS latest_gmail_link,
+            ARG_MAX(context_gdrive_links, effective_date) FILTER (WHERE context_gdrive_links IS NOT NULL) AS latest_gdrive_link
         FROM base
         GROUP BY 1, 3, 4
         HAVING COUNT(*) >= 2
@@ -850,7 +892,11 @@ VIEW_STATEMENTS = [
             ) AS DECIMAL(18, 2)
         ) AS estimated_annual_amount,
         first_date,
-        last_date
+        last_date,
+        latest_context_doc_type,
+        latest_context_summary,
+        latest_gmail_link,
+        latest_gdrive_link
     FROM classified
     WHERE cadence <> 'irregular' OR occurrence_count >= 3
     ORDER BY ABS(estimated_annual_amount) DESC, merchant_name
@@ -903,6 +949,14 @@ VIEW_STATEMENTS = [
     """,
     """
     CREATE OR REPLACE VIEW analytics.unmatched_receipts AS
+    WITH att AS (
+        SELECT
+            context_id,
+            STRING_AGG(DISTINCT filename, ', ' ORDER BY filename) AS attachment_names,
+            STRING_AGG(DISTINCT gdrive_url, ' | ' ORDER BY gdrive_url) FILTER (WHERE gdrive_url IS NOT NULL) AS gdrive_links
+        FROM normalized.receipt_attachments
+        GROUP BY context_id
+    )
     SELECT
         rc.context_id,
         rc.provider,
@@ -915,8 +969,12 @@ VIEW_STATEMENTS = [
         rc.currency,
         rc.order_id,
         rc.items_summary,
-        rc.subject
+        rc.subject,
+        rc.gmail_link,
+        att.attachment_names,
+        att.gdrive_links
     FROM normalized.receipt_context rc
+    LEFT JOIN att ON att.context_id = rc.context_id
     WHERE NOT EXISTS (
         SELECT 1
         FROM normalized.transaction_context_links l
