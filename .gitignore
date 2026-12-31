@@ -15,9 +15,18 @@ __pycache__/
 *.pyc
 .DS_Store
 *.json
+!config.json.example
 *.log
 *.xlsx
 *.pdf
+*.eml
+*.mbox
+*.beancount
+*.journal
+*.ledger
+*.hledger
+*.mt940
+*.sta
 .venv*/
 *.p12
 *.pfx
@@ -36,6 +45,7 @@ __pycache__/
 *.duckdb.*
 exports/
 imports/
+receipts/
 runs/
 sessions/
 backups/

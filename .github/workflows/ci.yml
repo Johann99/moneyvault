@@ -56,6 +56,9 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip check
 
+      - name: Run PII & secret guard on all tracked files
+        run: python scripts/pii_guard.py --tracked
+
       - name: Run all synthetic offline test suites
         run: |
           python tests/import_offline.py
@@ -70,3 +73,4 @@ jobs:
           python tests/context_and_gmail_offline.py
           python tests/commit_msg_offline.py
           python tests/security_audit_offline.py
+          python tests/pii_guard_offline.py

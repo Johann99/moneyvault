@@ -1,0 +1,9 @@
+repos:
+  - repo: local
+    hooks:
+      - id: moneyvault-pii-secret-guard
+        name: MoneyVault PII & Secret Guard
+        entry: python3 scripts/pii_guard.py --staged
+        language: system
+        pass_filenames: false
+        always_run: true
